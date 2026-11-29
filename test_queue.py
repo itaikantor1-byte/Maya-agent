@@ -106,6 +106,23 @@ class QueueTests(unittest.TestCase):
                 main.route_analysis(self.state, [{'text': 'x'}], {}, 'model', 'k')
         self.assertGreaterEqual(float(self.state.get('gemini:model_resume')), start + 300)
 
+    def test_changed_key_clears_only_that_providers_cooldown(self):
+        future = str(main.time.time() + 21600)
+        with patch.dict(os.environ, {'MISTRAL_API_KEY': 'old'}):
+            main.reset_changed_credentials(self.state, 'model', 'g')
+        self.state.set('mistral_resume', future)
+        self.state.set('mistral:payload:abc', future)
+        self.state.set('gemini:model_resume', future)
+        with patch.dict(os.environ, {'MISTRAL_API_KEY': 'old'}):
+            main.reset_changed_credentials(self.state, 'model', 'g')  # unchanged: keep pause
+        self.assertEqual(self.state.get('mistral_resume'), future)
+        with patch.dict(os.environ, {'MISTRAL_API_KEY': 'new'}):
+            main.reset_changed_credentials(self.state, 'model', 'g')
+        self.assertIsNone(self.state.get('mistral_resume'))
+        self.assertIsNone(self.state.get('mistral:payload:abc'))
+        self.assertEqual(self.state.get('gemini:model_resume'), future)
+        self.assertNotIn('new', ''.join(v for (v,) in self.state.db.execute('SELECT v FROM meta')))
+
     def test_quota_reset_is_next_0800_utc(self):
         base=1795939200 - 1795939200 % 86400  # midnight UTC
         self.assertEqual(main.next_quota_reset(base+3600), base+8*3600)

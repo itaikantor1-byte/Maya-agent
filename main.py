@@ -743,6 +743,17 @@ def provider_routes(model, key):
     return routes
 
 
+def reset_changed_credentials(state, model, key):
+    """A new or replaced API key gets an immediate try instead of waiting out the old key's pause."""
+    for provider, credential in provider_routes(model, key):
+        fingerprint = hashlib.sha256(credential.encode()).hexdigest()[:16]
+        if state.get(provider + "_key") != fingerprint:
+            with state.db:
+                state.db.execute("DELETE FROM meta WHERE k=? OR k LIKE ?", (provider + "_resume", provider + ":payload:%"))
+                state.db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (provider + "_key", fingerprint))
+            LOG.info("Provider %s key changed or new; cooldown cleared", provider)
+
+
 def route_analysis(state, parts, previous, model, key):
     """One provider attempt per dispatch, best available provider first. Cooldowns persist."""
     fingerprint = digest(["routing-v2", parts, previous])
@@ -1521,6 +1532,7 @@ def main():
         signal.signal(sig, lambda *_: STOP.set())
     # Production startup must not spend provider quota on synthetic examples.
     LOG.info("Analysis routes in order: %s", ", ".join(p for p, _ in provider_routes(os.environ["GEMINI_MODEL"], "x")))
+    reset_changed_credentials(state, os.environ["GEMINI_MODEL"], os.environ["GEMINI_API_KEY"])
     backup_configured = False
     if backup_configured and state.get("backup_enabled") != "1":
         with state.db:
