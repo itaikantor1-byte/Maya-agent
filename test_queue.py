@@ -97,6 +97,15 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(result['provider'],'gemini:flash-lite')
         self.assertEqual(gemini.call_args.args[2],'flash-lite')
 
+    def test_slow_failure_cooldown_counts_from_failure_time(self):
+        start = main.time.time()
+        def slow(*args, **kwargs):
+            raise main.requests.ReadTimeout()
+        with patch.object(main.time, 'time', side_effect=[start, start + 240] + [start + 240] * 10), patch.object(main, 'analyze', side_effect=slow):
+            with self.assertRaises(main.WorkDeferred):
+                main.route_analysis(self.state, [{'text': 'x'}], {}, 'model', 'k')
+        self.assertGreaterEqual(float(self.state.get('gemini:model_resume')), start + 300)
+
     def test_quota_reset_is_next_0800_utc(self):
         base=1795939200 - 1795939200 % 86400  # midnight UTC
         self.assertEqual(main.next_quota_reset(base+3600), base+8*3600)

@@ -13,8 +13,18 @@ class MonitorTests(unittest.TestCase):
             with patch.object(main.requests, 'post', return_value=Mock(status_code=503)) as send:
                 with self.assertRaises(main.Retryable):
                     main.analyze(parts, {}, 'test-model', 'AQ.fake-key')
-                self.assertEqual(send.call_args.kwargs['timeout'], (10, 120))
+                self.assertEqual(send.call_args.kwargs['timeout'], (10, 300))
                 self.assertEqual(send.call_args.kwargs['json']['contents'][0]['parts'][1:], parts)
+
+    def test_thinking_level_sent_and_dropped_when_rejected(self):
+        main.NO_THINKING_CONFIG.discard('m1')
+        with patch.object(main.requests, 'post', side_effect=[Mock(status_code=400), Mock(status_code=503, headers={}, json=Mock(return_value={}))]) as send:
+            with self.assertRaises(main.Retryable):
+                main.analyze([{"text": "x"}], {}, 'm1', 'AQ.fake-key')
+        first, second = [c.kwargs['json']['generationConfig'] for c in send.call_args_list]
+        self.assertEqual(first['thinkingConfig'], {'thinkingLevel': 'low'})
+        self.assertNotIn('thinkingConfig', second)
+        self.assertIn('m1', main.NO_THINKING_CONFIG)
 
     def test_invalid_timeout_rejected_before_request(self):
         with patch.dict(os.environ, {"GEMINI_READ_TIMEOUT_SECONDS": "0"}):
