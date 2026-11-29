@@ -41,3 +41,18 @@ After deployment, verify document discovery, the chosen model's structured PDF r
 Telegram lacks an idempotency key for sendMessage. If the server accepts a message but the connection dies before acknowledgment (or the worker stops before persisting success), retry can produce a duplicate. Ordinary restarts and acknowledged deliveries are deduplicated. Single-message notifications avoid partial multipart delivery.
 
 This worker is independent of the ChatGPT Maya automation. Deploying it does not modify or disable that task.
+
+## Analysis providers
+
+Tried in order, one attempt per dispatch; a blocked or failing provider passes the report to the next one.
+
+1. Gemini: `GEMINI_MODELS` (comma-separated, e.g. `gemini-3.8-flash,gemini-4-hydrogen`; default `GEMINI_MODEL`). Free tier: 20 requests/day per model. `GEMINI_DAILY_LIMIT` (20) and `GEMINI_PRIORITY_RESERVE` (6) keep the last requests for financial reports and deals.
+2. Any OpenAI-compatible API, configured only in Render, up to 5 slots:
+   - `COMPAT_1_URL`: API base or full `/chat/completions` URL (https only)
+   - `COMPAT_1_KEY`, `COMPAT_1_MODEL`
+   - optional `COMPAT_1_NAME` (shown in logs) and `COMPAT_1_MAX_CHARS` (skip reports with longer input)
+   - then `COMPAT_2_...` and so on.
+3. Mistral: `MISTRAL_API_KEY`, `MISTRAL_MODEL`.
+4. OpenRouter free models: `OPENROUTER_API_KEY`.
+
+Changing any key clears that provider's cooldown on the next start.
