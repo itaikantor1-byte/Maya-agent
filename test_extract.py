@@ -143,6 +143,20 @@ class PipelineAdditionsTests(unittest.TestCase):
         due = self.state.db.execute("SELECT due FROM jobs WHERE id='5'").fetchone()[0]
         self.assertLess(due - time.time(), main.EARLY_ALERT_AFTER)
 
+    def test_legacy_cached_pdf_is_compacted_before_analysis(self):
+        self.add_job('6', 'חברה-עסקה מהותית', 60)
+        big = {"inlineData": {"mimeType": "application/pdf", "data": "A" * 400000}}
+        self.state.db.execute("INSERT INTO document_cache VALUES ('6',?)", (json.dumps(
+            {"docs": ["d"], "parts": [{"text": "מקור: d"}, big], "context": {"title": "t"}}),))
+        self.state.db.commit()
+        with patch.object(extract, 'pdf_pages', return_value=["עמוד טקסט " * 30]), \
+                patch.object(main, 'analyze_with_backup', return_value={'decision': 'not_material'}) as model:
+            main.evaluate(self.state, '6', 'u6', 'model', 'key')
+        sent = model.call_args.args[1]
+        self.assertFalse(any("inlineData" in p for p in sent))
+        cached = self.state.db.execute("SELECT payload FROM document_cache WHERE id='6'").fetchone()[0]
+        self.assertLess(len(cached), 10000)
+
     def test_mistral_refuses_scanned_pdf_without_network(self):
         with self.assertRaises(ValueError):
             main.analyze_mistral([{"inlineData": {"data": "x"}}], {}, 'fake')

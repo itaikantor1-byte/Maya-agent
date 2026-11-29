@@ -557,7 +557,8 @@ def analyze(parts, previous, model, key, *, backup_available=None):
     read_timeout = int(os.getenv("GEMINI_READ_TIMEOUT_SECONDS", "45"))
     if not 30 <= read_timeout <= 900:
         raise ValueError("GEMINI_READ_TIMEOUT_SECONDS must be 30..900")
-    read_timeout = min(read_timeout, 120)
+    # Compact text normally answers in under a minute; a lower legacy setting caused ReadTimeouts.
+    read_timeout = min(max(read_timeout, 90), 120)
     LOG.info("Analysis request: model=%s parts=%d payload_bytes=%d timeout_seconds=%d",
              model, len(parts), len(json.dumps(parts).encode()), read_timeout)
     started = time.monotonic()
@@ -1037,6 +1038,15 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
     if cached_docs:
         saved_docs = json.loads(cached_docs[0])
         docs, parts, context = saved_docs['docs'], saved_docs['parts'], saved_docs['context']
+        if any("inlineData" in p for p in parts) and len(cached_docs[0]) > 300000:
+            # Documents cached before compaction existed: compact once and keep the small version.
+            parts, note = extract.compact_parts(parts, int(os.getenv("ANALYSIS_MAX_CHARS", "60000")))
+            if note:
+                parts.insert(0, {"text": note})
+            with state.db:
+                state.db.execute("UPDATE document_cache SET payload=? WHERE id=?", (json.dumps(
+                    {'docs': docs, 'parts': parts, 'context': context}, ensure_ascii=False), rid))
+            LOG.info("Report %s cached documents compacted chars_after=%d", rid, len(json.dumps(parts)))
     else:
         with DOCUMENT_LOCK:
             docs, parts = collect_documents(url, context)
