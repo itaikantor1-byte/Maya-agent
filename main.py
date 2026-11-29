@@ -153,6 +153,8 @@ class State:
           status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0, due REAL DEFAULT 0,
           analysis TEXT, notice INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS mail(id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS job_mail(job TEXT, mid TEXT, PRIMARY KEY(job, mid));
+        CREATE TABLE IF NOT EXISTS trash(mid TEXT PRIMARY KEY, status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS sent(id TEXT PRIMARY KEY, analysis TEXT);
         CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, text TEXT, status TEXT DEFAULT 'pending');
         ''')
@@ -172,14 +174,48 @@ class State:
         self.db.commit()
 
 
+def all_mail_folder(mail):
+    """Gmail's All Mail folder by its \\All special-use flag (its name depends on the account language)."""
+    status, lines = mail.list()
+    if status != "OK":
+        raise Retryable("folder list")
+    for line in lines or []:
+        text = line.decode(errors="replace") if isinstance(line, bytes) else str(line)
+        if "\\All" in text:
+            match = re.search(r'"([^"]+)"\s*$', text) or re.search(r'(\S+)\s*$', text)
+            if match:
+                return '"' + match.group(1) + '"'
+    raise Retryable("All Mail folder not found")
+
+
+def mail_folder(mail):
+    folder = os.getenv("GMAIL_FOLDER", "INBOX").strip() or "INBOX"
+    return all_mail_folder(mail) if folder.upper() == "ALL" else folder
+
+
 def scan(state):
     with imaplib.IMAP4_SSL("imap.gmail.com", timeout=30) as mail:
         mail.login(os.environ["GMAIL_USER"].strip(), os.environ["GMAIL_APP_PASSWORD"].replace(" ", ""))
-        status, _ = mail.select(os.getenv("GMAIL_FOLDER", "INBOX"), readonly=True)
+        folder = mail_folder(mail)
+        status, _ = mail.select(folder, readonly=True)
         if status != "OK":
             raise Retryable("mailbox selection")
         validity = mail.response("UIDVALIDITY")[1][0].decode()
         old_validity = state.get("uidvalidity")
+        if (state.get("folder") or "INBOX") != folder and state.get("cursor") is not None:
+            # Folder switch: restart from the last two days there. The Message-ID table prevents
+            # duplicate jobs and the age rules keep old reports from being analysed or sent.
+            since = time.strftime("%d-%b-%Y", time.gmtime(time.time() - 2 * 86400))
+            status, data = mail.uid("search", None, "SINCE", since, "FROM", '"' + SENDER + '"')
+            if status != "OK":
+                raise Retryable("mail search")
+            recent = sorted(int(x) for x in data[0].split())
+            with state.db:
+                state.db.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)", [
+                    ("folder", folder), ("uidvalidity", validity),
+                    ("cursor", str(recent[0] - 1 if recent else 0))])
+            LOG.info("Mail folder switched to %s; rescanning %d recent Maya messages", folder, len(recent))
+            old_validity = validity
         if old_validity and old_validity != validity:
             # Never silently discard mail after mailbox recreation.
             raise Retryable("UIDVALIDITY changed; explicit mailbox rebaseline required")
@@ -192,6 +228,7 @@ def scan(state):
         cursor = state.get("cursor")
         if cursor is None:
             state.set("uidvalidity", validity)
+            state.set("folder", folder)
             # Safe first start: establish a boundary, never flood historic alerts.
             state.set("cursor", max(ids, default=0))
             LOG.info("Initial mailbox boundary established; watching new Maya mail")
@@ -221,6 +258,7 @@ def scan(state):
                             received = time.time()
                         state.db.execute("INSERT OR IGNORE INTO timing(id,received) VALUES (?,?)",
                                          (report_id(url), received))
+                        state.db.execute("INSERT OR IGNORE INTO job_mail VALUES (?,?)", (report_id(url), mid))
                         LOG.info("Report %s ingested received_epoch=%.0f", report_id(url), received)
                 state.db.execute("INSERT OR IGNORE INTO mail VALUES (?)", (mid,))
                 state.db.execute("INSERT OR REPLACE INTO meta VALUES ('cursor',?)", (str(uid),))
@@ -1435,6 +1473,9 @@ def deliver(state, token, chat):
             if r.status_code == 200 and r.json().get("ok") is True:
                 state.db.execute("UPDATE outbox SET status='sent' WHERE id=?", (rid,))
                 state.db.execute("UPDATE timing SET delivered=? WHERE id=?", (time.time(), rid))
+                if ":" not in rid and os.getenv("TRASH_SENT_MAYA_MAIL", "1") == "1":
+                    # Only the full analysis alert; early numeric and access notices keep the mail.
+                    state.db.execute("INSERT OR IGNORE INTO trash(mid) SELECT mid FROM job_mail WHERE job=?", (rid,))
                 state.db.commit()
                 LOG.info("Alert %s delivered", rid)
                 timing = state.db.execute("SELECT delivered-received FROM timing WHERE id=?", (rid,)).fetchone()
@@ -1496,6 +1537,43 @@ def health(state, window=86400):
 
 def log_health(state):
     LOG.info("Health %s", json.dumps(health(state), ensure_ascii=False, sort_keys=True))
+
+
+SAFE_MID = re.compile(r"<?[\x21-\x7e]{1,250}>?")
+
+
+def trash_sent_mail(state):
+    """Move Maya emails whose analysis reached Telegram to Gmail Trash (recoverable for 30 days).
+
+    A mail carrying several reports waits until all of them are finished."""
+    rows = state.db.execute(
+        "SELECT t.mid FROM trash t WHERE t.status='pending' AND NOT EXISTS (SELECT 1 FROM job_mail m JOIN jobs j "
+        "ON j.id=m.job WHERE m.mid=t.mid AND j.status='pending') LIMIT 20").fetchall()
+    if not rows:
+        return
+    with imaplib.IMAP4_SSL("imap.gmail.com", timeout=30) as mail:
+        mail.login(os.environ["GMAIL_USER"].strip(), os.environ["GMAIL_APP_PASSWORD"].replace(" ", ""))
+        status, _ = mail.select(all_mail_folder(mail))  # read-write only here, only for these messages
+        if status != "OK":
+            raise Retryable("mailbox selection")
+        for (mid,) in rows:
+            if not SAFE_MID.fullmatch(mid) or '"' in mid or "\\" in mid:
+                result = "skipped_unsafe_id"
+            else:
+                status, data = mail.uid("search", None, "HEADER", "Message-ID", '"' + mid + '"', "FROM", '"' + SENDER + '"')
+                uids = data[0].split() if status == "OK" and data and data[0] else []
+                if len(uids) == 1:
+                    status, _ = mail.uid("store", uids[0].decode(), "+X-GM-LABELS", "(\\Trash)")
+                    result = "trashed" if status == "OK" else "pending"
+                else:
+                    result = "not_found" if not uids else "ambiguous"
+            with state.db:
+                if result == "pending":
+                    state.db.execute("UPDATE trash SET attempts=attempts+1, status=CASE WHEN attempts>=4 "
+                                     "THEN 'failed' ELSE 'pending' END WHERE mid=?", (mid,))
+                else:
+                    state.db.execute("UPDATE trash SET status=? WHERE mid=?", (result, mid))
+            LOG.info("Maya mail cleanup result=%s", result)
 
 
 def run_loop(path, name, interval, action, args):
@@ -1665,7 +1743,8 @@ def main():
              ("holdings", 2, process, (None, None, True)),
              ("analysis", 2, process, (os.environ["GEMINI_MODEL"], os.environ["GEMINI_API_KEY"])),
              ("delivery", 5, deliver, (os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"])),
-             ("health", 1800, log_health, ())]
+             ("health", 1800, log_health, ()),
+             ("mail_cleanup", 120, trash_sent_mail, ())]
     workers = [threading.Thread(target=run_loop, args=(os.environ["STATE_DB"], *loop),
                                 name=loop[0]) for loop in loops]
     for worker in workers:
