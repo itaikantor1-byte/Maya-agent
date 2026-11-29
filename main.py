@@ -22,6 +22,8 @@ from urllib.parse import urljoin, urlsplit
 import requests
 from bs4 import BeautifulSoup
 
+import rules
+
 LOG = logging.getLogger("maya")
 STOP = threading.Event()
 SENDER = "maya@mailtase.co.il"
@@ -321,18 +323,65 @@ def latest_financial_report(page, rid):
     return max(candidates)[1] if candidates else None
 
 
-def collect_documents(url, context=None):
+class BrowserNeeded(Exception):
+    """The lightweight report API cannot answer this filing; use the browser path."""
+
+
+MAYA_API = "https://maya.tase.co.il/api/v1/reports/"
+FOREIGN_RESULTS = re.compile(r'פורסמו בחו["״]ל')
+
+
+def api_documents(url, context=None):
+    """Read attachment URLs from the JSON endpoint Maya's own report page uses (no browser)."""
+    rid = report_id(url)
+    r = requests.get(MAYA_API + rid, timeout=(10, 30), allow_redirects=False,
+                     headers={"Accept": "application/json"})
+    if r.status_code != 200 or "json" not in r.headers.get("Content-Type", ""):
+        raise BrowserNeeded("report API HTTP " + str(r.status_code))
+    data = r.json()
+    if str(data.get("id")) != rid:
+        raise BrowserNeeded("report API id mismatch")
+    title = str(data.get("title") or "")
+    if FOREIGN_RESULTS.search(title):
+        # Linked 6-K results are discovered from the rendered company list.
+        raise BrowserNeeded("linked foreign results filing")
+    urls = set()
+    for item in data.get("attachments") or []:
+        kind = str(item.get("fileType") or "").lower()
+        if kind != "htm" and not kind.startswith("pdf"):
+            continue
+        doc = "https://" + DOC_HOST + "/" + str(item.get("url") or "").lstrip("/")
+        if not document_url(doc):
+            raise BrowserNeeded("unexpected attachment URL")
+        urls.add(doc)
+    if not urls:
+        raise BrowserNeeded("no attachments in report API")
+    if len(urls) > 12:
+        raise Retryable("too many attachments for one request")
+    if context is not None:
+        companies = data.get("companies") or []
+        if len(companies) == 1 and str(companies[0].get("companyId") or "").isdigit():
+            context["issuer"] = str(companies[0]["companyId"])
+        context["title"] = title
+    return urls
+
+
+HEAVY_RESOURCES = {"image", "font", "media"}
+
+
+def browser_documents(url, context=None):
     """Discover actual attachment tabs; never fabricate file paths."""
     from playwright.sync_api import sync_playwright
-    if not report_id(url):
-        raise Retryable("invalid report URL")
     urls = set()
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(headless=True, args=[
+            "--disable-dev-shm-usage", "--disable-gpu", "--disable-extensions"])
         browser_context = browser.new_context(service_workers="block")
         def guard(route):
             host = urlsplit(route.request.url).hostname or ""
-            if route.request.method not in ("GET", "POST", "OPTIONS") or not (host == "tase.co.il" or host.endswith(".tase.co.il")):
+            if route.request.resource_type in HEAVY_RESOURCES:
+                route.abort()
+            elif route.request.method not in ("GET", "POST", "OPTIONS") or not (host == "tase.co.il" or host.endswith(".tase.co.il")):
                 route.abort()
             else:
                 route.continue_()
@@ -365,6 +414,21 @@ def collect_documents(url, context=None):
                 urls.update(related_docs)
         finally:
             browser.close()
+    return urls
+
+
+def collect_documents(url, context=None):
+    if not report_id(url):
+        raise Retryable("invalid report URL")
+    try:
+        urls = api_documents(url, context)
+        source = "api"
+    except (BrowserNeeded, requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as exc:
+        LOG.info("Report %s documents via browser reason=%s", report_id(url),
+                 str(exc) if isinstance(exc, BrowserNeeded) else type(exc).__name__)
+        urls = browser_documents(url, context)
+        source = "browser"
+    LOG.info("Report %s documents source=%s count=%d", report_id(url), source, len(urls))
     if not urls:
         raise Retryable("no original documents")
     parts = []
@@ -900,6 +964,55 @@ def verified_adjustment(title, parts, previous, report_date):
 
 
 DOCUMENT_LOCK = threading.Lock()
+MAX_ALERT_AGE = float(os.getenv("MAX_ALERT_AGE_HOURS", "24")) * 3600
+
+
+def rule_result(context, rule):
+    """A local not_material decision; rules never produce material alerts."""
+    return {"decision": "not_material", "duplicate_of": "", "company": "", "title": context.get("title", ""),
+            "reported_at": "", "summary": "נסגר בכלל מקומי: " + rule, "importance": "", "impact": "לא ניתן לקבוע",
+            "confidence": "גבוהה", "missing": "", "facts": [], "rule": rule}
+
+
+def local_texts(parts):
+    """Plain text of all documents, or None when any PDF page cannot be read locally."""
+    from pypdf import PdfReader
+    texts = []
+    for part in parts:
+        if "text" in part:
+            texts.append(part["text"])
+            continue
+        try:
+            reader = PdfReader(io.BytesIO(base64.b64decode(part["inlineData"]["data"])))
+            pages = [page.extract_text() or "" for page in reader.pages]
+        except Exception:
+            return None
+        if not pages or any(len(re.sub(r"\s", "", t)) < 40 for t in pages):
+            return None
+        texts.extend(pages)
+    return texts
+
+
+def prefilter(state):
+    """Close routine filings by subject before any document download or model call."""
+    rows = state.db.execute("SELECT id,subject FROM jobs WHERE status='pending' AND analysis IS NULL").fetchall()
+    closed = []
+    for rid, subject in rows:
+        category, rule = rules.classify(subject)
+        if category == "routine" and not insurance_transition(subject or ""):
+            closed.append((rid, rule))
+    if not closed:
+        return 0
+    now = time.time()
+    with state.db:
+        for rid, rule in closed:
+            saved = json.dumps({"analysis": {"decision": "not_material", "rule": rule}, "docs": [], "issuer": ""})
+            state.db.execute("UPDATE jobs SET status='done', analysis=? WHERE id=? AND status='pending'", (saved, rid))
+            state.db.execute("UPDATE timing SET ready=? WHERE id=? AND ready IS NULL", (now, rid))
+            state.db.execute("DELETE FROM document_cache WHERE id=?", (rid,))
+    for rid, rule in closed:
+        LOG.info("Report %s completed decision=not_material reason=rule:%s", rid, rule)
+    return len(closed)
 
 
 def evaluate(state, rid, url, model, key, historical=False, documents_only=False):
@@ -927,6 +1040,12 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
         sent = state.db.execute("SELECT analysis FROM sent WHERE id=?", (related_id,)).fetchone()
         if sent:
             previous = {related_id: sent[0], **previous}
+    subject = state.db.execute("SELECT subject FROM jobs WHERE id=?", (rid,)).fetchone()
+    category, rule = rules.classify(subject[0] if subject else "")
+    if category == "holdings" and not historical:
+        texts = local_texts(parts)
+        if texts is not None and not rules.holdings_mention_insurer(texts + [context.get("title", "")]):
+            return rule_result(context, rule + "_no_insurer"), docs, issuer
     if context.get("title", "").startswith("התאמת החזקות"):
         received = state.db.execute("SELECT date FROM jobs WHERE id=?", (rid,)).fetchone()
         exact = verified_adjustment(context["title"], parts, previous, received[0] if received else "")
@@ -1001,6 +1120,8 @@ def replay_one(state, model, key):
 
 
 def process(state, model, key, documents_only=False):
+    if not documents_only:
+        prefilter(state)
     jobs = state.db.execute(
         "SELECT id,subject,date,url,analysis,attempts,notice FROM jobs WHERE status='pending' AND due<=? "
         "AND (instr(coalesce(subject,''),'התאמת החזקות')>0 AND id NOT IN (SELECT id FROM needs_model))=? "
@@ -1054,7 +1175,8 @@ def process(state, model, key, documents_only=False):
                     # Include queued alerts for dedup even before Telegram delivery.
                     state.db.execute("INSERT OR REPLACE INTO sent VALUES (?,?)", (rid, json.dumps(a, ensure_ascii=False)))
                 state.db.execute("UPDATE jobs SET status='done' WHERE id=?", (rid,))
-            LOG.info("Report %s completed decision=%s", rid, a["decision"])
+            LOG.info("Report %s completed decision=%s%s", rid, a["decision"],
+                     " reason=rule:" + a["rule"] if a.get("rule") else "")
             timing = state.db.execute("SELECT ready-received FROM timing WHERE id=?", (rid,)).fetchone()
             if timing and timing[0] is not None:
                 LOG.info("Report %s mail_to_ready_seconds=%.1f", rid, timing[0])
@@ -1104,6 +1226,12 @@ def deliver(state, token, chat):
             state.db.commit()
             LOG.info("Alert %s suppressed by user preference", rid)
             continue
+        received = state.db.execute("SELECT received FROM timing WHERE id=?", (rid.removeprefix("access:"),)).fetchone()
+        if received and received[0] and time.time() - received[0] > MAX_ALERT_AGE:
+            state.db.execute("UPDATE outbox SET status='skipped_stale' WHERE id=?", (rid,))
+            state.db.commit()
+            LOG.warning("Alert %s not sent: report older than %.0f hours", rid, MAX_ALERT_AGE / 3600)
+            continue
         saved = state.db.execute("SELECT analysis FROM sent WHERE id=?", (rid,)).fetchone()
         if saved:
             try:
@@ -1134,6 +1262,55 @@ def deliver(state, token, chat):
         except (requests.RequestException, ValueError):
             LOG.warning("Telegram response unavailable; alert retained")
             break
+
+
+PROVIDERS = ("gemini", "groq", "openrouter", "openai")
+
+
+def health(state, window=86400):
+    """Pipeline health for the last window: queue, decisions, latency, delivery, provider cooldowns."""
+    now = time.time()
+    since = now - window
+    status = dict(state.db.execute("SELECT status,COUNT(*) FROM jobs GROUP BY status").fetchall())
+    oldest = state.db.execute("SELECT MIN(t.received) FROM jobs j JOIN timing t ON t.id=j.id "
+                              "WHERE j.status='pending'").fetchone()[0]
+    decisions, rule_names, delays = {}, {}, []
+    for analysis, delay in state.db.execute(
+            "SELECT j.analysis,t.ready-t.received FROM jobs j JOIN timing t ON t.id=j.id "
+            "WHERE t.received>=? AND j.status='done'", (since,)):
+        try:
+            a = json.loads(analysis or "{}").get("analysis") or {}
+        except ValueError:
+            a = {}
+        decision = a.get("decision", "excluded")
+        decisions[decision] = decisions.get(decision, 0) + 1
+        if a.get("rule"):
+            rule_names[a["rule"]] = rule_names.get(a["rule"], 0) + 1
+        elif delay is not None and decision != "excluded":
+            delays.append(delay)
+    delays.sort()
+    pick = lambda q: round(delays[min(len(delays) - 1, int(q * len(delays)))]) if delays else None
+    delivered = [d for (d,) in state.db.execute(
+        "SELECT delivered-received FROM timing WHERE received>=? AND delivered IS NOT NULL", (since,))]
+    outbox = dict(state.db.execute(
+        "SELECT o.status,COUNT(*) FROM outbox o JOIN timing t ON t.id=replace(o.id,'access:','') "
+        "WHERE t.received>=? GROUP BY o.status", (since,)).fetchall())
+    return {
+        "window_hours": round(window / 3600),
+        "jobs_by_status": status,
+        "pending": status.get("pending", 0),
+        "oldest_pending_minutes": round((now - oldest) / 60) if oldest else None,
+        "decisions": decisions,
+        "closed_by_rule": rule_names,
+        "analyzed_ready_seconds": {"count": len(delays), "p50": pick(0.5), "p90": pick(0.9)},
+        "delivered": {"count": len(delivered), "within_20_min": sum(d <= 1200 for d in delivered)},
+        "outbox": outbox,
+        "provider_cooldown_seconds": {p: max(0, round(float(state.get(p + "_resume") or 0) - now)) for p in PROVIDERS},
+    }
+
+
+def log_health(state):
+    LOG.info("Health %s", json.dumps(health(state), ensure_ascii=False, sort_keys=True))
 
 
 def run_loop(path, name, interval, action, args):
@@ -1196,8 +1373,14 @@ def main():
     parser.add_argument("--inspect", help="Read a public Maya report without Gmail, AI or Telegram")
     parser.add_argument("--test-report", help="Analyze a public report and send a marked Telegram test; no mailbox or production state changes")
     parser.add_argument("--review", action="store_true", help="Print silent replay results and live mail-to-ready latency")
+    parser.add_argument("--health", action="store_true", help="Print queue, latency, delivery and provider status")
     parser.add_argument("--label", nargs=2, metavar=("REPORT", "DECISION"), help="Record a human replay label")
     args = parser.parse_args()
+    if args.health:
+        state = State(os.environ["STATE_DB"])
+        print(json.dumps(health(state), ensure_ascii=False, indent=2))
+        state.db.close()
+        return
     if args.review or args.label:
         state = State(os.environ["STATE_DB"])
         if args.label:
@@ -1296,7 +1479,8 @@ def main():
     loops = [("mail", 30, scan, ()),
              ("holdings", 2, process, (None, None, True)),
              ("analysis", 2, process, (os.environ["GEMINI_MODEL"], os.environ["GEMINI_API_KEY"])),
-             ("delivery", 5, deliver, (os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]))]
+             ("delivery", 5, deliver, (os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"])),
+             ("health", 1800, log_health, ())]
     workers = [threading.Thread(target=run_loop, args=(os.environ["STATE_DB"], *loop),
                                 name=loop[0]) for loop in loops]
     for worker in workers:

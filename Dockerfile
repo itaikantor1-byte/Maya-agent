@@ -4,6 +4,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && python -m playwright install --with-deps chromium
 RUN useradd -m worker && mkdir /var/data && chown worker:worker /var/data
-COPY main.py .
+COPY *.py .
 USER worker
 CMD ["python", "main.py"]
