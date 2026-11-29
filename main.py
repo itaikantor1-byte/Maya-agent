@@ -754,7 +754,21 @@ def reset_changed_credentials(state, model, key):
             LOG.info("Provider %s key changed or new; cooldown cleared", provider)
 
 
-def route_analysis(state, parts, previous, model, key):
+def gemini_budget(state, provider, priority, now):
+    """Count Gemini requests per model per quota day and keep the last ones for important reports.
+
+    Returns None when a request may be sent, else the seconds until the daily reset."""
+    limit = int(os.getenv("GEMINI_DAILY_LIMIT", "20"))
+    reserve = int(os.getenv("GEMINI_PRIORITY_RESERVE", "6"))
+    day = int((now - 8 * 3600) // 86400)
+    used = int(state.get(provider + ":used:" + str(day)) or 0)
+    if used >= limit or (priority >= 2 and used >= limit - reserve):
+        return next_quota_reset(now) - now
+    state.set(provider + ":used:" + str(day), used + 1)
+    return None
+
+
+def route_analysis(state, parts, previous, model, key, priority=0):
     """One provider attempt per dispatch, best available provider first. Cooldowns persist."""
     fingerprint = digest(["routing-v2", parts, previous])
     now = time.time()
@@ -767,6 +781,10 @@ def route_analysis(state, parts, previous, model, key):
             continue
         try:
             if provider.startswith("gemini:"):
+                wait = gemini_budget(state, provider, priority, now)
+                if wait is not None:
+                    waits.append(wait)
+                    continue
                 result = analyze(parts, previous, provider.split(":", 1)[1], credential, backup_available=True)
             elif provider == "mistral":
                 result = analyze_mistral(parts, previous, credential)
@@ -812,8 +830,8 @@ def route_analysis(state, parts, previous, model, key):
     raise WorkDeferred(max(5, min(waits, default=60)))
 
 
-def analyze_with_backup(state, parts, previous, model, key):
-    return route_analysis(state, parts, compact_previous(previous), model, key)
+def analyze_with_backup(state, parts, previous, model, key, priority=0):
+    return route_analysis(state, parts, compact_previous(previous), model, key, priority)
 
 
 def excluded_notice(title):
@@ -1056,7 +1074,7 @@ def prefilter(state):
     return len(closed)
 
 
-def evaluate(state, rid, url, model, key, historical=False, documents_only=False):
+def evaluate(state, rid, url, model, key, historical=False, documents_only=False, priority=0):
     context = {}
     cached_docs = state.db.execute("SELECT payload FROM document_cache WHERE id=?", (rid,)).fetchone()
     if cached_docs:
@@ -1108,7 +1126,7 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
     official_title = context.get("title", "")
     parts.insert(0, {"text": "כותרת רשמית במאיה: " + official_title})
     try:
-        a = analyze_with_backup(state, parts, previous, model, key)
+        a = analyze_with_backup(state, parts, previous, model, key, priority)
     except (AnalysisRateLimit, WorkDeferred):
         raise
     except Exception as exc:
@@ -1249,7 +1267,7 @@ def process(state, model, key, documents_only=False):
                 a, docs = saved["analysis"], saved["docs"]
                 issuer = saved.get("issuer", "")
             else:
-                a, docs, issuer = evaluate(state, rid, url, model, key, documents_only=True) if documents_only else evaluate(state, rid, url, model, key)
+                a, docs, issuer = evaluate(state, rid, url, model, key, documents_only=True) if documents_only else evaluate(state, rid, url, model, key, priority=priority((rid, subject)))
                 stage = "analysis"
                 if a["decision"] == "unknown":
                     raise Retryable("model could not verify content")
@@ -1395,6 +1413,8 @@ def health(state, window=86400):
         "analyzed_ready_seconds": {"count": len(delays), "p50": pick(0.5), "p90": pick(0.9)},
         "delivered": {"count": len(delivered), "within_20_min": sum(d <= 1200 for d in delivered)},
         "outbox": outbox,
+        "gemini_requests_today": {k.split(":used:")[0]: int(v) for k, v in state.db.execute(
+            "SELECT k,v FROM meta WHERE k LIKE ?", ("%:used:" + str(int((now - 8 * 3600) // 86400)),))},
         "provider_cooldown_seconds": {k[:-7]: max(0, round(float(v) - now)) for k, v in state.db.execute(
             "SELECT k,v FROM meta WHERE k LIKE '%\\_resume' ESCAPE '\\'") if float(v) > now},
     }

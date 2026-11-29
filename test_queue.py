@@ -123,6 +123,26 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.state.get('gemini:model_resume'), future)
         self.assertNotIn('new', ''.join(v for (v,) in self.state.db.execute('SELECT v FROM meta')))
 
+    def test_daily_budget_keeps_reserve_for_important_reports(self):
+        calls = []
+        def ok(parts, previous, model, key, **kw):
+            calls.append(model)
+            return {'decision': 'not_material'}
+        with patch.dict(os.environ, {'GEMINI_MODELS': 'a,b', 'GEMINI_DAILY_LIMIT': '3', 'GEMINI_PRIORITY_RESERVE': '1'}), \
+                patch.object(main, 'analyze', side_effect=ok):
+            for _ in range(2):
+                main.route_analysis(self.state, [{'text': 'x'}], {}, 'a', 'k', priority=3)
+            self.assertEqual(calls, ['a', 'a'])
+            main.route_analysis(self.state, [{'text': 'x'}], {}, 'a', 'k', priority=3)
+            self.assertEqual(calls[-1], 'b')      # model a keeps its last request
+            main.route_analysis(self.state, [{'text': 'x'}], {}, 'a', 'k', priority=0)
+            self.assertEqual(calls[-1], 'a')      # the reserve goes to a financial report
+            with self.assertRaises(main.WorkDeferred):
+                for _ in range(5):
+                    main.route_analysis(self.state, [{'text': 'x'}], {}, 'a', 'k', priority=3)
+        h = main.health(self.state)
+        self.assertEqual(h['gemini_requests_today'], {'gemini:a': 3, 'gemini:b': 2})
+
     def test_quota_reset_is_next_0800_utc(self):
         base=1795939200 - 1795939200 % 86400  # midnight UTC
         self.assertEqual(main.next_quota_reset(base+3600), base+8*3600)
