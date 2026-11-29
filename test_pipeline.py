@@ -48,7 +48,8 @@ class PipelineTests(unittest.TestCase):
             browser.assert_not_called()
         self.assertEqual(urls, {"https://mayafiles.tase.co.il/rhtm/1784001-1785000/H1784922.htm",
                                 "https://mayafiles.tase.co.il/rpdf/1784001-1785000/P1784922-00.pdf"})
-        self.assertEqual(context, {"issuer": "715", "title": "דוח רבעון 3 לשנת 2026"})
+        self.assertEqual(context, {"issuer": "715", "title": "דוח רבעון 3 לשנת 2026",
+                                   "xbrl_url": "https://mayafiles.tase.co.il/xbrl/1784001-1785000/X1784922.xbrl"})
 
     def test_api_failure_falls_back_to_browser(self):
         blocked = Mock(status_code=403, headers={"Content-Type": "text/html"})
@@ -113,7 +114,7 @@ class PipelineTests(unittest.TestCase):
         h = main.health(self.state)
         self.assertEqual(h['pending'], 1)
         self.assertEqual(h['closed_by_rule'], {'dormant_shares': 1})
-        self.assertEqual(set(h['provider_cooldown_seconds']), set(main.PROVIDERS))
+        self.assertEqual(h['provider_cooldown_seconds'], {})
 
 
 if __name__ == '__main__':
