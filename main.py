@@ -712,30 +712,72 @@ def next_quota_reset(now=None):
     return reset if reset > now + 60 else reset + day
 
 
-def analyze_mistral(parts, previous, api_key):
+def analyze_chat(parts, previous, url, api_key, model, label, max_chars=0):
+    """Any OpenAI-compatible chat completions API (Mistral, Cerebras, DeepSeek, SambaNova, ...)."""
     if any("inlineData" in p for p in parts):
         raise ValueError("PDF requires visual analysis")
     text = "\n\n".join(p["text"] for p in parts)
+    if max_chars and len(text) > max_chars:
+        raise ValueError("input exceeds provider limit")
     fields = ", ".join(FIELDS) + ", facts"
-    r = requests.post("https://api.mistral.ai/v1/chat/completions",
-        headers={"Authorization": "Bearer " + api_key}, timeout=(10, 120), json={
-            "model": os.getenv("MISTRAL_MODEL", "mistral-large-latest"),
+    body = {"model": model,
             "messages": [{"role": "system", "content": SYSTEM + "\nהחזר אובייקט JSON יחיד עם השדות: " + fields},
                          {"role": "user", "content": "התראות קודמות לצורך השוואה בלבד: "
                           + json.dumps(previous, ensure_ascii=False) + "\n\n" + text}],
-            "response_format": {"type": "json_object"}, "temperature": 0.1, "max_tokens": 3500})
-    LOG.info("Mistral analysis HTTP %d", r.status_code)
+            "response_format": {"type": "json_object"}, "temperature": 0.1, "max_tokens": 3500}
+    r = requests.post(url, headers={"Authorization": "Bearer " + api_key}, timeout=(10, 180), json=body)
+    if r.status_code == 400:
+        # Some compatible APIs reject response_format; the prompt already demands JSON.
+        body = {k: v for k, v in body.items() if k != "response_format"}
+        r = requests.post(url, headers={"Authorization": "Bearer " + api_key}, timeout=(10, 180), json=body)
+    LOG.info("%s analysis HTTP %d", label, r.status_code)
     r.raise_for_status()
     choice = r.json()["choices"][0]
     if choice.get("finish_reason") != "stop":
         raise ValueError("incomplete response")
-    return checked_result(json.loads(choice["message"]["content"]), parts, previous)
+    content = choice["message"]["content"]
+    match = re.search(r"\{.*\}", content, re.S)  # tolerate a fenced or prefixed JSON answer
+    return checked_result(json.loads(match.group(0) if match else content), parts, previous)
+
+
+def analyze_mistral(parts, previous, api_key):
+    return analyze_chat(parts, previous, "https://api.mistral.ai/v1/chat/completions", api_key,
+                        os.getenv("MISTRAL_MODEL", "mistral-large-latest"), "Mistral")
+
+
+COMPAT_SLOTS = 5
+
+
+def compat_providers():
+    """Providers configured only in Render: COMPAT_<n>_URL, COMPAT_<n>_KEY, COMPAT_<n>_MODEL, optional
+    COMPAT_<n>_NAME and COMPAT_<n>_MAX_CHARS. The URL is the API base or the full chat/completions URL."""
+    found = []
+    for n in range(1, COMPAT_SLOTS + 1):
+        url = os.getenv(f"COMPAT_{n}_URL", "").strip().rstrip("/")
+        key = os.getenv(f"COMPAT_{n}_KEY", "").strip()
+        model = os.getenv(f"COMPAT_{n}_MODEL", "").strip()
+        if not (url and key and model):
+            continue
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+            LOG.warning("COMPAT_%d_URL ignored: must be a plain https URL", n)
+            continue
+        if not url.endswith("/chat/completions"):
+            url += "/chat/completions"
+        name = re.sub(r"[^a-z0-9_-]", "", os.getenv(f"COMPAT_{n}_NAME", "").strip().lower()) or f"compat{n}"
+        try:
+            max_chars = int(os.getenv(f"COMPAT_{n}_MAX_CHARS", "0") or 0)
+        except ValueError:
+            max_chars = 0
+        found.append({"name": name, "url": url, "key": key, "model": model, "max_chars": max_chars})
+    return found
 
 
 def provider_routes(model, key):
-    """Ordered by quality: Gemini models, then Mistral, then the free OpenRouter pool."""
+    """Ordered by quality: Gemini models, configured compatible providers, Mistral, then OpenRouter free."""
     models = [m.strip() for m in (os.getenv("GEMINI_MODELS") or model or "").split(",") if m.strip()]
     routes = [("gemini:" + m, key) for m in models if re.fullmatch(r"[a-zA-Z0-9._-]+", m)]
+    routes += [("compat:" + c["name"], c["key"]) for c in compat_providers()]
     for name, env in (("mistral", "MISTRAL_API_KEY"), ("openrouter", "OPENROUTER_API_KEY")):
         credential = os.getenv(env, "").strip()
         if credential:
@@ -786,6 +828,9 @@ def route_analysis(state, parts, previous, model, key, priority=0):
                     waits.append(wait)
                     continue
                 result = analyze(parts, previous, provider.split(":", 1)[1], credential, backup_available=True)
+            elif provider.startswith("compat:"):
+                c = next(c for c in compat_providers() if "compat:" + c["name"] == provider)
+                result = analyze_chat(parts, previous, c["url"], credential, c["model"], provider, c["max_chars"])
             elif provider == "mistral":
                 result = analyze_mistral(parts, previous, credential)
             else:
