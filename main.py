@@ -552,13 +552,16 @@ def analysis_failure_reason(exc):
     return reasons.get(str(exc), "unspecified")
 
 
+NO_THINKING_CONFIG = set()
+
+
 def analyze(parts, previous, model, key, *, backup_available=None):
     key = normalize_gemini_key(key)
     read_timeout = int(os.getenv("GEMINI_READ_TIMEOUT_SECONDS", "45"))
     if not 30 <= read_timeout <= 900:
         raise ValueError("GEMINI_READ_TIMEOUT_SECONDS must be 30..900")
-    # Compact text normally answers in under a minute; a lower legacy setting caused ReadTimeouts.
-    read_timeout = min(max(read_timeout, 90), 120)
+    # Thinking models can take minutes even on compact text; a short read timeout wastes the call.
+    read_timeout = min(max(read_timeout, 240), 300)
     LOG.info("Analysis request: model=%s parts=%d payload_bytes=%d timeout_seconds=%d",
              model, len(parts), len(json.dumps(parts).encode()), read_timeout)
     started = time.monotonic()
@@ -566,11 +569,20 @@ def analyze(parts, previous, model, key, *, backup_available=None):
     fact_fields = ("metric", "value", "period", "scope", "source", "page")
     schema["properties"]["facts"] = {"type": "array", "items": {"type": "object",
         "properties": {k: {"type": "string"} for k in fact_fields}, "required": list(fact_fields)}}
-    r = requests.post("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
-        headers={"x-goog-api-key": key}, timeout=(10, read_timeout), json={
-            "systemInstruction": {"parts": [{"text": SYSTEM}]},
+    body = {"systemInstruction": {"parts": [{"text": SYSTEM}]},
             "contents": [{"role": "user", "parts": [{"text": "התראות קודמות לצורך השוואה בלבד: " + json.dumps(previous, ensure_ascii=False)}] + parts}],
-            "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema}})
+            "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema}}
+    thinking = os.getenv("GEMINI_THINKING_LEVEL", "low").strip()
+    if thinking and model not in NO_THINKING_CONFIG:
+        body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": thinking}
+    url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent"
+    r = requests.post(url, headers={"x-goog-api-key": key}, timeout=(10, read_timeout), json=body)
+    if r.status_code == 400 and "thinkingConfig" in body["generationConfig"]:
+        # Model does not accept a thinking level: remember and resend once without it.
+        NO_THINKING_CONFIG.add(model)
+        body = {**body, "generationConfig": {k: v for k, v in body["generationConfig"].items() if k != "thinkingConfig"}}
+        LOG.info("Gemini model %s rejected thinkingConfig; retrying without it", model)
+        r = requests.post(url, headers={"x-goog-api-key": key}, timeout=(10, read_timeout), json=body)
     LOG.info("Analysis response: HTTP %d elapsed_seconds=%.1f", r.status_code, time.monotonic() - started)
     if r.status_code in (429, 500, 502, 503, 504):
         retry_after = r.headers.get("Retry-After")
@@ -750,6 +762,7 @@ def route_analysis(state, parts, previous, model, key):
             else:
                 result = analyze_backup(parts, previous, credential, openrouter=True)
         except (Retryable, requests.RequestException, ValueError, KeyError, TypeError, IndexError) as exc:
+            now = time.time()  # a slow call must not eat its own cooldown
             response = getattr(exc, "response", None)
             status = getattr(exc, "status", response.status_code if response is not None else None)
             retry_after = getattr(exc, "delay", 0)
