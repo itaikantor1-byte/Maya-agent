@@ -785,6 +785,35 @@ def provider_routes(model, key):
     return routes
 
 
+def openrouter_key_status(api_key):
+    """Log the key's limits from OpenRouter's key endpoint. Uses no model quota; never logs the key or label."""
+    try:
+        r = requests.get("https://openrouter.ai/api/v1/key", headers={"Authorization": "Bearer " + api_key},
+                         timeout=(10, 15))
+        data = r.json().get("data", {}) if r.ok else {}
+    except (requests.RequestException, ValueError, AttributeError):
+        LOG.warning("OpenRouter key status unavailable")
+        return None
+    if not isinstance(data, dict):
+        data = {}
+    safe = {}
+    def collect(prefix, value):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                collect(prefix + k + ".", v)
+        elif isinstance(value, (bool, int, float)) or value is None:
+            name = prefix.rstrip(".")
+            if re.search(r"free|limit|usage|rate|interval|requests", name, re.I):
+                safe[name] = value
+        elif isinstance(value, str) and re.fullmatch(r"\d+[smhd]?", value):
+            name = prefix.rstrip(".")
+            if re.search(r"rate|interval", name, re.I):
+                safe[name] = value
+    collect("", data)
+    LOG.info("OpenRouter key status HTTP %d %s", r.status_code, json.dumps(safe, sort_keys=True))
+    return safe
+
+
 def reset_changed_credentials(state, model, key):
     """A new or replaced API key gets an immediate try instead of waiting out the old key's pause."""
     for provider, credential in provider_routes(model, key):
@@ -1598,6 +1627,8 @@ def main():
     # Production startup must not spend provider quota on synthetic examples.
     LOG.info("Analysis routes in order: %s", ", ".join(p for p, _ in provider_routes(os.environ["GEMINI_MODEL"], "x")))
     reset_changed_credentials(state, os.environ["GEMINI_MODEL"], os.environ["GEMINI_API_KEY"])
+    if os.getenv("OPENROUTER_API_KEY", "").strip():
+        openrouter_key_status(os.environ["OPENROUTER_API_KEY"].strip())
     backup_configured = False
     if backup_configured and state.get("backup_enabled") != "1":
         with state.db:

@@ -67,5 +67,27 @@ class CompatProviderTests(unittest.TestCase):
             post.assert_not_called()
 
 
+class OpenRouterStatusTests(unittest.TestCase):
+    def test_logs_limits_without_key_or_label(self):
+        body = {"data": {"label": "sk-or-v1-abc...xyz", "usage": 0, "limit": None, "is_free_tier": False,
+                         "rate_limit": {"requests": 20, "interval": "10s"}, "free_requests_per_day": 1000}}
+        response = Mock(status_code=200, ok=True)
+        response.json.return_value = body
+        with patch.object(main.requests, 'get', return_value=response) as get, \
+                self.assertLogs(main.LOG, 'INFO') as logs:
+            safe = main.openrouter_key_status('secret-key')
+        self.assertEqual(get.call_args.args[0], 'https://openrouter.ai/api/v1/key')
+        self.assertEqual(safe['free_requests_per_day'], 1000)
+        self.assertEqual(safe['is_free_tier'], False)
+        self.assertEqual(safe['rate_limit.interval'], '10s')
+        text = ' '.join(logs.output)
+        self.assertNotIn('secret-key', text)
+        self.assertNotIn('sk-or', text)
+
+    def test_failure_does_not_raise(self):
+        with patch.object(main.requests, 'get', side_effect=main.requests.ConnectionError()):
+            self.assertIsNone(main.openrouter_key_status('k'))
+
+
 if __name__ == '__main__':
     unittest.main()
