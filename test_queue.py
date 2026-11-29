@@ -57,16 +57,18 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.state.db.execute("SELECT status FROM jobs WHERE id='2'").fetchone()[0],'pending')
 
     def test_one_provider_attempt_then_next_route(self):
-        with patch.dict(os.environ, {'GROQ_API_KEY':'fake'}), patch.object(main,'analyze',side_effect=main.AnalysisRateLimit('120')) as primary, patch.object(main,'chunked_groq',return_value={'decision':'not_material'}) as groq:
+        with patch.dict(os.environ, {'MISTRAL_API_KEY':'fake'}), patch.object(main,'analyze',side_effect=main.AnalysisRateLimit('120')) as primary, patch.object(main,'analyze_mistral',return_value={'decision':'not_material'}) as backup:
             with self.assertRaises(main.WorkDeferred):
                 main.route_analysis(self.state,[{'text':'test'}],{},'model','fake')
-            groq.assert_not_called()
+            backup.assert_not_called()
             result=main.route_analysis(self.state,[{'text':'test'}],{},'model','fake')
             self.assertEqual(result['decision'],'not_material')
+            self.assertEqual(result['provider'],'mistral')
             self.assertEqual(primary.call_count,1)
 
     def test_validation_failure_not_reported_as_http_503(self):
-        with patch.dict(os.environ, {'GROQ_API_KEY':'fake'}), patch.object(main,'chunked_groq',side_effect=ValueError('sensitive input must not be logged')):
+        self.state.set('gemini:model_resume', main.time.time()+1000)
+        with patch.dict(os.environ, {'MISTRAL_API_KEY':'fake'}), patch.object(main,'analyze_mistral',side_effect=ValueError('sensitive input must not be logged')):
             with self.assertLogs(main.LOG, level='WARNING') as logs:
                 with self.assertRaises(main.WorkDeferred):
                     main.route_analysis(self.state,[{'text':'test'}],{},'model','')
@@ -77,35 +79,28 @@ class QueueTests(unittest.TestCase):
         self.assertNotIn('sensitive input',message)
 
     def test_exhausted_credit_long_cooldown(self):
-        self.state.set('gemini_resume', main.time.time()+1000)
+        self.state.set('gemini:model_resume', main.time.time()+1000)
         response=Mock(status_code=429, headers={})
         response.json.return_value={'error':{'code':'credit_balance_exhausted'}}
         error=main.requests.HTTPError(response=response)
-        with patch.dict(os.environ,{'OPENAI_API_KEY':'fake'}),patch.object(main,'analyze_backup',side_effect=error) as backup:
+        with patch.dict(os.environ,{'OPENROUTER_API_KEY':'fake'}),patch.object(main,'analyze_backup',side_effect=error) as backup:
             with self.assertRaises(main.WorkDeferred): main.route_analysis(self.state,[],{},'model','fake')
-            self.assertGreater(float(self.state.get('openai_resume')),main.time.time()+21000)
+            self.assertGreater(float(self.state.get('openrouter_resume')),main.time.time()+21000)
             with self.assertRaises(main.WorkDeferred): main.route_analysis(self.state,[],{},'model','fake')
             self.assertEqual(backup.call_count,1)
 
-    def test_413_shrinks_payload_not_global_block(self):
-        self.state.set('gemini_resume',main.time.time()+1000)
-        response=Mock(status_code=413,headers={})
-        response.json.return_value={}
-        with patch.dict(os.environ,{'GROQ_API_KEY':'fake'}),patch.object(main,'chunked_groq',side_effect=main.requests.HTTPError(response=response)):
-            with self.assertRaises(main.WorkDeferred): main.route_analysis(self.state,[{'text':'x'}],{},'model','fake')
-        self.assertEqual(self.state.get('groq_budget:'+main.digest([{'text':'x'}])),'2000')
-        self.assertIsNone(self.state.get('groq_resume'))
+    def test_daily_gemini_quota_waits_for_reset_and_tries_next_model(self):
+        with patch.dict(os.environ, {'GEMINI_MODELS':'flash,flash-lite'}), patch.object(main,'analyze',side_effect=[main.AnalysisRateLimit(None, 429, 'GenerateRequestsPerDayPerProjectPerModel-FreeTier'), {'decision':'not_material'}]) as gemini:
+            with self.assertRaises(main.WorkDeferred): main.route_analysis(self.state,[{'text':'x'}],{},'flash','fake')
+            self.assertGreater(float(self.state.get('gemini:flash_resume')), main.time.time()+60)
+            result=main.route_analysis(self.state,[{'text':'x'}],{},'flash','fake')
+        self.assertEqual(result['provider'],'gemini:flash-lite')
+        self.assertEqual(gemini.call_args.args[2],'flash-lite')
 
-    def test_chunk_resume_and_tail_coverage(self):
-        parts=[{'text':'מקור: https://mayafiles.tase.co.il/example.htm'}, {'text':'א'*8500+'הערת סוף חשובה'}]
-        response=Mock(status_code=200)
-        response.json.return_value={'choices':[{'finish_reason':'stop','message':{'content':json.dumps({'readable':True,'notes':'סיכום נתונים ותנאים מן המקור'})}}]}
-        with patch.object(main.requests,'post',return_value=response) as send:
-            for _ in range(4):
-                with self.assertRaises(main.WorkDeferred): main.chunked_groq(self.state,parts,{},'fake')
-            sent=[call.kwargs['json']['messages'][1]['content'] for call in send.call_args_list]
-            self.assertEqual(len(sent),len(set(sent)))
-            self.assertTrue(any('הערת סוף חשובה' in s for s in sent))
+    def test_quota_reset_is_next_0800_utc(self):
+        base=1795939200 - 1795939200 % 86400  # midnight UTC
+        self.assertEqual(main.next_quota_reset(base+3600), base+8*3600)
+        self.assertEqual(main.next_quota_reset(base+9*3600), base+86400+8*3600)
 
     def test_source_cache_survives_provider_deferral(self):
         self.state.db.execute("INSERT INTO jobs(id,url) VALUES ('123','url')")
@@ -113,31 +108,6 @@ class QueueTests(unittest.TestCase):
             for _ in range(2):
                 with self.assertRaises(main.WorkDeferred): main.evaluate(self.state,'123','url','model','fake')
             self.assertEqual(docs.call_count,1)
-
-    def test_chunk_pipeline_completes_after_all_chunks(self):
-        parts=[{'text':'מקור: https://mayafiles.tase.co.il/example.htm'}, {'text':'תוכן מלא '*1200+'הערת סוף'}]
-        answer=dict.fromkeys(main.FIELDS,'')
-        answer['decision']='not_material'
-        calls=[]
-        def reply(*args,**kwargs):
-            calls.append(kwargs['json'])
-            extraction=kwargs['json']['messages'][0]['content']==main.CHUNK_PROMPT
-            value={'readable':True,'notes':'הערת סוף: נתונים מתוך המקטע'} if extraction else answer
-            response=Mock(status_code=200)
-            response.json.return_value={'choices':[{'finish_reason':'stop','message':{'content':json.dumps(value)}}]}
-            return response
-        with patch.object(main.requests,'post',side_effect=reply):
-            for _ in range(20):
-                try:
-                    result=main.chunked_groq(self.state,parts,{},'fake')
-                    break
-                except main.WorkDeferred:
-                    pass
-            else:
-                self.fail('pipeline never finished')
-        self.assertEqual(result['decision'],'not_material')
-        self.assertIn('all_chunks',calls[-1]['messages'][1]['content'])
-        self.assertGreater(len(calls),2)
 
     def test_scanned_page_does_not_become_nonmaterial(self):
         page=Mock()
