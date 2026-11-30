@@ -750,7 +750,7 @@ def next_quota_reset(now=None):
     return reset if reset > now + 60 else reset + day
 
 
-def analyze_chat(parts, previous, url, api_key, model, label, max_chars=0):
+def analyze_chat(parts, previous, url, api_key, model, label, max_chars=0, max_tokens=3500, extra=None):
     """Any OpenAI-compatible chat completions API (Mistral, Cerebras, DeepSeek, SambaNova, ...)."""
     if any("inlineData" in p for p in parts):
         raise ValueError("PDF requires visual analysis")
@@ -762,7 +762,7 @@ def analyze_chat(parts, previous, url, api_key, model, label, max_chars=0):
             "messages": [{"role": "system", "content": SYSTEM + "\nהחזר אובייקט JSON יחיד עם השדות: " + fields},
                          {"role": "user", "content": "התראות קודמות לצורך השוואה בלבד: "
                           + json.dumps(previous, ensure_ascii=False) + "\n\n" + text}],
-            "response_format": {"type": "json_object"}, "temperature": 0.1, "max_tokens": 3500}
+            "response_format": {"type": "json_object"}, "temperature": 0.1, "max_tokens": max_tokens, **(extra or {})}
     r = requests.post(url, headers={"Authorization": "Bearer " + api_key}, timeout=(10, 180), json=body)
     if r.status_code == 400:
         # Some compatible APIs reject response_format; the prompt already demands JSON.
@@ -901,7 +901,15 @@ def route_analysis(state, parts, previous, model, key, priority=0):
             elif provider == "mistral":
                 result = analyze_mistral(parts, previous, credential)
             else:
-                result = analyze_backup(parts, previous, credential, openrouter=True)
+                if any("inlineData" in p for p in parts):
+                    result = analyze_backup(parts, previous, credential, openrouter=True)  # scanned PDFs: file parser
+                else:
+                    # Chat API with room for reasoning models: low reasoning effort, hidden reasoning,
+                    # and a large output budget so answers are not cut off.
+                    result = analyze_chat(parts, previous, "https://openrouter.ai/api/v1/chat/completions", credential,
+                                          os.getenv("OPENROUTER_MODEL", "openrouter/free"), "OpenRouter",
+                                          max_tokens=int(os.getenv("OPENROUTER_MAX_TOKENS", "12000")),
+                                          extra={"reasoning": {"effort": "low", "exclude": True}})
         except (Retryable, requests.RequestException, ValueError, KeyError, TypeError, IndexError) as exc:
             now = time.time()  # a slow call must not eat its own cooldown
             response = getattr(exc, "response", None)
@@ -926,7 +934,10 @@ def route_analysis(state, parts, previous, model, key, priority=0):
                 delay = max(retry_after, 60)
             if payload_only:
                 # Reject only this payload; other reports can still use the provider.
-                state.set(provider + ":payload:" + fingerprint, now + max(delay, 3600))
+                # A cut-off answer is usually the model, not the report: retry soon (the free router
+                # may pick another model). Other bad answers wait 10 minutes, not an hour.
+                retry = 120 if analysis_failure_reason(exc) == "incomplete_response" else 600
+                state.set(provider + ":payload:" + fingerprint, now + retry)
             else:
                 state.set(provider + "_resume", now + delay)
             actual_wait = max(float(state.get(provider + "_resume") or 0),

@@ -75,7 +75,7 @@ class QueueTests(unittest.TestCase):
         message=' '.join(logs.output)
         self.assertIn('category=validation_or_extraction',message)
         self.assertIn('HTTP=none',message)
-        self.assertIn('delay=3600s',message)
+        self.assertIn('delay=600s',message)
         self.assertNotIn('sensitive input',message)
 
     def test_exhausted_credit_long_cooldown(self):
@@ -83,7 +83,7 @@ class QueueTests(unittest.TestCase):
         response=Mock(status_code=429, headers={})
         response.json.return_value={'error':{'code':'credit_balance_exhausted'}}
         error=main.requests.HTTPError(response=response)
-        with patch.dict(os.environ,{'OPENROUTER_API_KEY':'fake'}),patch.object(main,'analyze_backup',side_effect=error) as backup:
+        with patch.dict(os.environ,{'OPENROUTER_API_KEY':'fake'}),patch.object(main,'analyze_chat',side_effect=error) as backup:
             with self.assertRaises(main.WorkDeferred): main.route_analysis(self.state,[],{},'model','fake')
             self.assertGreater(float(self.state.get('openrouter_resume')),main.time.time()+21000)
             with self.assertRaises(main.WorkDeferred): main.route_analysis(self.state,[],{},'model','fake')
