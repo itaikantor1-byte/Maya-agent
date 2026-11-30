@@ -40,6 +40,8 @@ class SectorTests(unittest.TestCase):
         self.assertIn("חנויות זהות", main.SYSTEM)
         self.assertIn("NIM", main.SYSTEM)
         self.assertIn("3300", main.SYSTEM)
+        for kpi in ("LCR", "משכנתאות", "צבירות נטו", "יעד הדירקטוריון", "חיים, בריאות, כללי"):
+            self.assertIn(kpi, main.SYSTEM)
         self.assertIn("sector", main.FIELDS)
 
     def test_alert_shows_sector_and_hides_empty_missing(self):
@@ -59,6 +61,7 @@ class SectorTests(unittest.TestCase):
     def test_sector_kpi_pages_are_kept(self):
         self.assertTrue(extract.KEY_TERMS.search("צמיחה בחנויות זהות"))
         self.assertTrue(extract.KEY_TERMS.search("ARPU"))
+        self.assertTrue(extract.KEY_TERMS.search("צבירה נטו בפנסיה"))
 
 
 class XbrlTests(unittest.TestCase):
