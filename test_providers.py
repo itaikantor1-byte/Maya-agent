@@ -67,6 +67,38 @@ class CompatProviderTests(unittest.TestCase):
             post.assert_not_called()
 
 
+class OpenRouterChatTests(unittest.TestCase):
+    def setUp(self):
+        self.state = main.State(':memory:')
+
+    def tearDown(self):
+        self.state.db.close()
+
+    def test_text_reports_use_chat_api_with_large_budget_and_low_reasoning(self):
+        self.state.set('gemini:g_resume', main.time.time() + 3600)
+        with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'k', 'GEMINI_MODELS': 'g'}), \
+                patch.object(main.requests, 'post', return_value=reply(json.dumps(ANSWER, ensure_ascii=False))) as post:
+            result = main.route_analysis(self.state, [{'text': 'דיווח'}], {}, 'g', 'gk')
+        body = post.call_args.kwargs['json']
+        self.assertEqual(post.call_args.args[0], 'https://openrouter.ai/api/v1/chat/completions')
+        self.assertEqual(body['model'], 'openrouter/free')
+        self.assertEqual(body['max_tokens'], 12000)
+        self.assertEqual(body['reasoning'], {'effort': 'low', 'exclude': True})
+        self.assertEqual(result['provider'], 'openrouter')
+
+    def test_cut_off_answer_retries_in_two_minutes(self):
+        self.state.set('gemini:g_resume', main.time.time() + 3600)
+        with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'k', 'GEMINI_MODELS': 'g'}), \
+                patch.object(main.requests, 'post', return_value=reply('{"decision"', finish='length')):
+            with self.assertRaises(main.WorkDeferred):
+                main.route_analysis(self.state, [{'text': 'דיווח'}], {}, 'g', 'gk')
+        waits = [float(v) - main.time.time() for k, v in self.state.db.execute(
+            "SELECT k,v FROM meta WHERE k LIKE 'openrouter:payload:%'")]
+        self.assertEqual(len(waits), 1)
+        self.assertLess(waits[0], 130)
+        self.assertIsNone(self.state.get('openrouter_resume'))  # other reports keep using it
+
+
 class OpenRouterStatusTests(unittest.TestCase):
     def test_logs_limits_without_key_or_label(self):
         body = {"data": {"label": "sk-or-v1-abc...xyz", "usage": 0, "limit": None, "is_free_tier": False,

@@ -555,7 +555,28 @@ impact (חיובי/שלילי/מעורב/לא ניתן לקבוע), confidence (
 כלול מטבע ויחידות בערך, תקופה ותאריך מפורשים, מגזר או מאוחד, וכתובת מדויקת מתוך המסמכים.
 הפרד ביצוע בפועל מתחזית. אם חסרה אסמכתא השמט את הנתון. בציטוט נתון קודם כלול תקופה ומקור.
 ציין תנאים וסיכונים והפרד עובדות מהערכתך. אין להבטיח תגובת מניה.'''
-FIELDS = ["decision", "duplicate_of", "company", "title", "reported_at", "summary", "importance", "impact", "confidence", "missing"]
+SECTOR_PLAYBOOK = '''
+ניתוח לפי סקטור (חובה): זהה תחילה את הסקטור של החברה המדווחת מתוך המסמכים והחזר אותו בשדה sector (למשל: בנקים, ביטוח, נדל"ן מניב, יזמות מגורים, קמעונאות ומזון, אנרגיה וחשמל, נפט וגז, טכנולוגיה ושבבים, ביטחוניות, תעשייה, תקשורת, בנייה ותשתיות, פארמה וביומד, אחזקות והשקעות, אשראי חוץ-בנקאי, תיירות ומלונאות).
+בדוחות כספיים ובאירועים עסקיים נתח את מדדי המפתח של הסקטור, השווה לתקופה המקבילה ולרבעון הקודם כשהם זמינים, והסבר מה השתנה ולמה:
+- בנקים: הכנסות ריבית נטו ו-NIM, צמיחת תיק האשראי, הוצאות להפסדי אשראי ושיעורן, תשואה להון (ROE), יחס הון עצמי רובד 1 (CET1), יחס יעילות, איכות אשראי.
+- ביטוח: CSM ותנועתו (עסקים חדשים), רווח כולל ו-ROE, יחס כושר פירעון (סולבנסי), רווח חיתומי/יחס משולב בביטוח כללי, תשואות ההשקעות והשפעת הריבית.
+- נדל"ן מניב: NOI ו-NOI זהה (same property), FFO, שיעור תפוסה, שערוכים ושיעורי היוון, LTV, חוב פיננסי נטו, שכר דירה ממוצע וחידושי חוזים.
+- יזמות מגורים: יחידות שנמכרו ושוויין וקצב המכירות, שיעור רווח גולמי, רווח גולמי צפוי שטרם הוכר ועודפים צפויים, התקדמות שיווק, מלאי קרקעות, מימון וליווי, מינוף.
+- קמעונאות ומזון: צמיחה בחנויות זהות (SSS), צמיחת מכירות כוללת, מכירות למ"ר, שיעור רווח גולמי ושינויו, פתיחות וסגירות סניפים, EBITDA ושיעורה (לפני ואחרי IFRS 16), מלאי והון חוזר, מחירי חומרי גלם.
+- אנרגיה וחשמל: הספק מחובר ובהקמה ובייזום (MW/MWh, אגירה בנפרד), מועדי הפעלה, ייצור בפועל, מחירי חשמל ותעריף, EBITDA ו-FFO פרויקטלי וקבוצתי, מימון פרויקטים.
+- נפט וגז: היקף הפקה, מחיר מימוש, רזרבות ומשאבים, עלויות הפקה, EBITDA, חוב ותמלוגים.
+- טכנולוגיה ושבבים: צמיחת הכנסות, תחזית (guidance) מול קודמת, רווחיות גולמית ותפעולית, צבר והזמנות, ריכוזיות לקוחות, מזומנים ותזרים.
+- ביטחוניות: צבר הזמנות, הזמנות חדשות ויחס book-to-bill, רווחיות תפעולית, תזרים מזומנים.
+- תעשייה: היקפי מכירות ומחירים, עלויות חומרי גלם ואנרגיה, שיעורי רווחיות, ניצולת.
+- תקשורת: מנויים, ARPU, נטישה, EBITDA, השקעות הוניות ותזרים חופשי.
+- בנייה ותשתיות: צבר עבודות, פרויקטים חדשים, רווחיות פרויקטים, תזרים.
+- פארמה וביומד: שלב הניסויים ותוצאותיהם, אישורים רגולטוריים, הכנסות ממוצרים, מזומנים וזמן ריצה (runway).
+- אחזקות והשקעות: NAV ושווי האחזקות, חוב סולו ו-LTV סולו, דיבידנדים מחברות מוחזקות.
+- אשראי חוץ-בנקאי: היקף תיק האשראי, מרווח, הפרשות וחובות בעייתיים, מינוף ומקורות מימון.
+- תיירות ומלונאות: תפוסה, מחיר ממוצע לחדר (ADR), RevPAR.
+לכל סקטור אחר בחר את 4–6 המדדים המקובלים בו. בשדה importance הצג את מדדי הסקטור המרכזיים ואת השינוי בהם, ובשדה missing ציין אילו מדדי מפתח של הסקטור לא נמצאו במסמכים. אל תמציא מדד שאינו מופיע במקור.'''
+SYSTEM = SYSTEM.replace("סכום שדות הטקסט עד 2700 תווים", "סכום שדות הטקסט עד 3300 תווים") + SECTOR_PLAYBOOK
+FIELDS = ["decision", "duplicate_of", "company", "title", "reported_at", "summary", "importance", "impact", "confidence", "missing", "sector"]
 
 
 def normalize_gemini_key(key):
@@ -750,7 +771,7 @@ def next_quota_reset(now=None):
     return reset if reset > now + 60 else reset + day
 
 
-def analyze_chat(parts, previous, url, api_key, model, label, max_chars=0):
+def analyze_chat(parts, previous, url, api_key, model, label, max_chars=0, max_tokens=3500, extra=None):
     """Any OpenAI-compatible chat completions API (Mistral, Cerebras, DeepSeek, SambaNova, ...)."""
     if any("inlineData" in p for p in parts):
         raise ValueError("PDF requires visual analysis")
@@ -762,7 +783,7 @@ def analyze_chat(parts, previous, url, api_key, model, label, max_chars=0):
             "messages": [{"role": "system", "content": SYSTEM + "\nהחזר אובייקט JSON יחיד עם השדות: " + fields},
                          {"role": "user", "content": "התראות קודמות לצורך השוואה בלבד: "
                           + json.dumps(previous, ensure_ascii=False) + "\n\n" + text}],
-            "response_format": {"type": "json_object"}, "temperature": 0.1, "max_tokens": 3500}
+            "response_format": {"type": "json_object"}, "temperature": 0.1, "max_tokens": max_tokens, **(extra or {})}
     r = requests.post(url, headers={"Authorization": "Bearer " + api_key}, timeout=(10, 180), json=body)
     if r.status_code == 400:
         # Some compatible APIs reject response_format; the prompt already demands JSON.
@@ -901,7 +922,15 @@ def route_analysis(state, parts, previous, model, key, priority=0):
             elif provider == "mistral":
                 result = analyze_mistral(parts, previous, credential)
             else:
-                result = analyze_backup(parts, previous, credential, openrouter=True)
+                if any("inlineData" in p for p in parts):
+                    result = analyze_backup(parts, previous, credential, openrouter=True)  # scanned PDFs: file parser
+                else:
+                    # Chat API with room for reasoning models: low reasoning effort, hidden reasoning,
+                    # and a large output budget so answers are not cut off.
+                    result = analyze_chat(parts, previous, "https://openrouter.ai/api/v1/chat/completions", credential,
+                                          os.getenv("OPENROUTER_MODEL", "openrouter/free"), "OpenRouter",
+                                          max_tokens=int(os.getenv("OPENROUTER_MAX_TOKENS", "12000")),
+                                          extra={"reasoning": {"effort": "low", "exclude": True}})
         except (Retryable, requests.RequestException, ValueError, KeyError, TypeError, IndexError) as exc:
             now = time.time()  # a slow call must not eat its own cooldown
             response = getattr(exc, "response", None)
@@ -926,7 +955,10 @@ def route_analysis(state, parts, previous, model, key, priority=0):
                 delay = max(retry_after, 60)
             if payload_only:
                 # Reject only this payload; other reports can still use the provider.
-                state.set(provider + ":payload:" + fingerprint, now + max(delay, 3600))
+                # A cut-off answer is usually the model, not the report: retry soon (the free router
+                # may pick another model). Other bad answers wait 10 minutes, not an hour.
+                retry = 120 if analysis_failure_reason(exc) == "incomplete_response" else 600
+                state.set(provider + ":payload:" + fingerprint, now + retry)
             else:
                 state.set(provider + "_resume", now + delay)
             actual_wait = max(float(state.get(provider + "_resume") or 0),
@@ -1009,6 +1041,8 @@ def compact_previous(previous):
 
 
 def validate_analysis(a, previous):
+    if isinstance(a, dict):
+        a.setdefault("sector", "")  # some providers omit it; never reject an analysis for that
     if not isinstance(a, dict) or any(not isinstance(a.get(k), str) for k in FIELDS):
         raise ValueError("schema")
     if a["decision"] not in {"material", "not_material", "unknown", "duplicate"}:
@@ -1019,7 +1053,7 @@ def validate_analysis(a, previous):
         raise ValueError("empty material result")
     if a["decision"] == "material" and not hebrew_analysis(a):
         raise ValueError("material analysis must be in Hebrew")
-    if sum(len(v) for v in a.values()) > 3000:
+    if sum(len(v) for v in a.values()) > 3600:
         raise ValueError("oversized result")
 
 
@@ -1029,11 +1063,14 @@ def alert_text(a, url, docs):
     label = {"material": "🔴 דיווח מהותי", "not_material": "⚪ דיווח לא מהותי",
              "unknown": "⚠️ מהותיות טרם נקבעה", "duplicate": "↪️ דיווח כפול"}[a["decision"]]
     heading = "למה הדיווח מהותי לחברה — הערכה" if a["decision"] == "material" else "נימוק הסיווג — הערכה"
-    return (f"{label}\n📢 {a['company']} — {a['title']}\n{a['reported_at']}\n\n"
+    sector = (a.get("sector") or "").strip()
+    missing = (a.get("missing") or "").strip()
+    return (f"{label}\n📢 {a['company']} — {a['title']}\n"
+            + (f"🏷️ סקטור: {sector}\n" if sector else "") + f"{a['reported_at']}\n\n"
             f"תקציר נאמן (לא ציטוט מלא):\n{a['summary']}\n\n"
             f"{heading}:\n{a['importance']}\n\n"
             f"השפעה: {a['impact']} | ביטחון: {a['confidence']}\n"
-            f"מידע חסר ותנאים: {a['missing']}\n\n{url}\n" + "\n".join(docs[:2]))
+            + (f"מידע חסר ותנאים: {missing}\n" if missing else "") + f"\n{url}\n" + "\n".join(docs[:2]))
 
 
 # Exchange titles may use either ענין or עניין.
