@@ -41,11 +41,30 @@ class QueueTests(unittest.TestCase):
             self.state.db.execute('INSERT INTO jobs(id,subject) VALUES (?,?)',(rid,subject))
         self.state.db.commit()
         with patch.object(main,'evaluate',side_effect=main.WorkDeferred(60)) as evaluate:
-            main.process(self.state,'model','key')
-            self.assertEqual(evaluate.call_args.args[1],'3')
-            main.process(self.state,'model','key')
-            self.assertEqual(evaluate.call_args.args[1],'2')
+            order=[]
+            for _ in range(3):
+                main.process(self.state,'model','key')
+                order.append(evaluate.call_args.args[1])
+        # User priority: insurer status and deals before financial reports; a deferred job never blocks the next.
+        self.assertEqual(order,['1','2','3'])
         self.assertEqual(self.state.db.execute('SELECT sum(attempts) FROM jobs').fetchone()[0],0)
+
+    def test_event_headings_for_key_events(self):
+        base = {"decision": "material", "company": "חברה", "title": "כותרת", "reported_at": "", "summary": "תקציר",
+                "importance": "חשיבות", "impact": "חיובי", "confidence": "גבוהה", "missing": "", "sector": ""}
+        cases = [("משק אנרגיה-החל להיות בעל ענין- הפניקס פיננסים", "🏦"),
+                 ("אורמת-הסכם לרכישת הקומפלקס הגיאותרמי", "🤝"),
+                 ("רמי לוי-דוח רבעון 3 לשנת 2026", "📊"),
+                 ("חברה-דיבידנד", "🔴 דיווח מהותי")]
+        for subject, mark in cases:
+            text = main.alert_text(dict(base), "u", [], subject)
+            self.assertIn(mark, text.splitlines()[0], subject)
+            self.assertIn("מהותי", text.splitlines()[0], subject)
+
+    def test_listing_approval_is_not_insurer_status_change(self):
+        subject = "קבוצת אשטרום-אישור מנכל הבורסה לרישום ניירות ערך למסחר-הקצאה פרטית"
+        self.assertNotEqual(main.event_kind(subject), "insurer")
+        self.assertIn("רישום למסחר, הקצאה פרטית", main.SYSTEM)
 
     def test_archives_old_pending_and_outbox_not_sent(self):
         self.state.db.execute("INSERT INTO jobs(id,date) VALUES ('1','Thu, 19 Nov 2026 12:00:00 +0200')")
