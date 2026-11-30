@@ -35,6 +35,32 @@ def fake_pdf(pages):
     return {"inlineData": {"mimeType": "application/pdf", "data": base64.b64encode(json.dumps(pages).encode()).decode()}}
 
 
+class SectorTests(unittest.TestCase):
+    def test_playbook_in_instructions_and_schema(self):
+        self.assertIn("חנויות זהות", main.SYSTEM)
+        self.assertIn("NIM", main.SYSTEM)
+        self.assertIn("3300", main.SYSTEM)
+        self.assertIn("sector", main.FIELDS)
+
+    def test_alert_shows_sector_and_hides_empty_missing(self):
+        a = {"decision": "material", "company": "שופרסל", "title": "דוח רבעון 3", "reported_at": "30/11/2026",
+             "summary": "צמיחה בחנויות זהות של 4%", "importance": "שיפור ברווחיות הגולמית", "impact": "חיובי",
+             "confidence": "גבוהה", "missing": "", "sector": "קמעונאות ומזון"}
+        text = main.alert_text(a, "https://maya.tase.co.il/reports/details/1", [])
+        self.assertIn("🏷️ סקטור: קמעונאות ומזון", text)
+        self.assertNotIn("מידע חסר", text)
+
+    def test_missing_sector_is_accepted(self):
+        a = {k: "" for k in main.FIELDS if k != "sector"}
+        a.update(decision="not_material")
+        main.validate_analysis(a, {})
+        self.assertEqual(a["sector"], "")
+
+    def test_sector_kpi_pages_are_kept(self):
+        self.assertTrue(extract.KEY_TERMS.search("צמיחה בחנויות זהות"))
+        self.assertTrue(extract.KEY_TERMS.search("ARPU"))
+
+
 class XbrlTests(unittest.TestCase):
     def test_key_figures_and_margins(self):
         x = extract.parse_xbrl(XBRL, SRC)
