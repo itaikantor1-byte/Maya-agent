@@ -407,6 +407,7 @@ def api_documents(url, context=None):
         companies = data.get("companies") or []
         if len(companies) == 1 and str(companies[0].get("companyId") or "").isdigit():
             context["issuer"] = str(companies[0]["companyId"])
+            context["issuer_name"] = str(companies[0].get("name") or "").strip()
         context["title"] = title
     return urls
 
@@ -662,6 +663,39 @@ def analyze(parts, previous, model, key, *, backup_available=None):
         raise Retryable("invalid analysis result") from None
 
 
+
+def adjustment_rows(parts):
+    """Parse only a recognized exchange adjustment table with balanced integer rows."""
+    rows = []
+    for part in parts:
+        text = part.get("text", "")
+        if not all(label in text for label in ("התאמת", "יתרת פתיחה", "תנועת התאמה", "יתרת סגירה", "יחידת קשר עם החברות")):
+            continue
+        for line in text.splitlines():
+            m = re.match(r"^\s*(.+?)\s+מניה\s+([\d,]+)\s+(-?[\d,]+)\s+([\d,]+)\s+(\d{1,2}\.\d{1,2}\.\d{2,4})(?:\s|$)", line)
+            if not m:
+                continue
+            holder, opening, change, closing, date = m.groups()
+            opening, change, closing = (int(x.replace(",", "")) for x in (opening, change, closing))
+            if opening + change == closing:
+                rows.append((holder.strip(), opening, change, closing, date))
+    return rows
+
+
+def check_adjustment_numbers(result, parts):
+    """Reject a proven opening/change swap; never infer economic materiality here."""
+    rows = adjustment_rows(parts)
+    if len(rows) != 1:
+        return
+    _, opening, change, closing, _ = rows[0]
+    body = " ".join(str(result.get(k, "")) for k in ("summary", "importance"))
+    body = body.replace(",", "").replace("־", "-").replace("‑", "-")
+    # Covers the observed claim 'from [adjustment] shares to [closing] shares'.
+    wrong_from = re.search(r"מ[- ]?" + str(change) + r"\s*מניות\s*ל[- ]?" + str(closing) + r"\b", body)
+    wrong_growth = re.search(r"(?:גידול|תוספת|עלייה)\s+(?:של\s+)?(?:כ[- ]?)?" + str(opening) + r"\s*מניות", body)
+    if opening != change and (wrong_from or wrong_growth):
+        raise ValueError("holding_adjustment_column_mismatch")
+
 def checked_result(a, parts, previous):
     if not isinstance(a, dict):
         raise ValueError("invalid result")
@@ -669,6 +703,7 @@ def checked_result(a, parts, previous):
     sources = {p["text"].removeprefix("מקור: ") for p in parts if p.get("text", "").startswith("מקור: ")}
     facts = a.pop("facts", [])
     validate_analysis(a, previous)
+    check_adjustment_numbers(a, parts)
     a["facts"] = [f for f in facts if isinstance(f, dict)
                   and all(isinstance(f.get(k), str) and len(f[k]) <= 350 for k in fact_fields)
                   and all(f[k].strip() for k in fact_fields if k != "page")
@@ -1251,10 +1286,19 @@ def prefilter(state):
     return len(closed)
 
 
-def reporting_company(subject):
-    """Read only an explicit issuer prefix in the Maya mail subject."""
-    match = re.match(r"^\s*([^\r\n]{2,100}?)\s*[-–—]\s*\S", subject or "")
-    return match.group(1).strip() if match else ""
+def reporting_company(subject, official_title=""):
+    """Use the official title boundary, preserving hyphens within issuer names."""
+    subject = subject or ""
+    title = " ".join(official_title.split())
+    if title:
+        for match in re.finditer(r"[-–—]", subject):
+            suffix = " ".join(subject[match.end():].split()).rstrip(".…")
+            if len(suffix) >= 8 and (title.startswith(suffix) or suffix.startswith(title)):
+                return subject[:match.start()].strip()
+    # An ambiguous subject must not overwrite a model's issuer with a truncated name.
+    if len(re.findall(r"[-–—]", subject)) != 1:
+        return ""
+    return subject.split(re.search(r"[-–—]", subject).group(), 1)[0].strip()
 
 
 def evaluate(state, rid, url, model, key, historical=False, documents_only=False, priority=0):
@@ -1308,11 +1352,17 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
         parts.insert(0, {"text": "רקע היסטורי בלבד – נתוני החברה מדיווחים קודמים: " + json.dumps(facts, ensure_ascii=False)})
     official_title = context.get("title", "")
     # The authorized Maya email identifies the listed issuer, not a subsidiary in an annex.
-    issuer_name = reporting_company(subject[0] if subject else "")
+    issuer_name = context.get("issuer_name") or reporting_company(subject[0] if subject else "", official_title)
     if issuer_name:
         parts.insert(0, {"text": "החברה הציבורית המדווחת לפי הודעת מאיה: " + issuer_name +
             ". נתח את ההשפעה על חברה זו. הבחן בינה לבין חברה בת או חברת פרויקט; אין לייחס לה את מלוא הסכומים בלי חלק החזקה מאומת."})
     parts.insert(0, {"text": "כותרת רשמית במאיה: " + official_title})
+    rows = adjustment_rows(parts)
+    if rows:
+        labelled = "\n".join(f"{holder}: יתרת פתיחה={opening:,}; תנועת התאמה={change:,}; יתרת סגירה={closing:,}; נכון ליום {date}"
+                             for holder, opening, change, closing, date in rows)
+        parts.insert(0, {"text": "מיפוי עמודות מאומת חשבונית מטבלת התאמת ההחזקות:\n" + labelled +
+            "\nאין להחליף יתרת פתיחה בתנועת התאמה. התאמה אינה מוכיחה רכישה במועד הפרסום; קרא גם הערות שוליים."})
     try:
         a = analyze_with_backup(state, parts, previous, model, key, priority)
     except (AnalysisRateLimit, WorkDeferred):
@@ -1461,6 +1511,7 @@ def process(state, model, key, documents_only=False):
                 a, docs, issuer = evaluate(state, rid, url, model, key, documents_only=True) if documents_only else evaluate(state, rid, url, model, key, priority=priority((rid, subject)))
                 stage = "analysis"
                 if a["decision"] == "unknown":
+                    LOG.warning("Report %s analysis_unresolved decision=unknown provider=%s; not a non-material classification", rid, a.get("provider", "unknown"))
                     raise Retryable("model could not verify content")
                 state.db.execute("UPDATE jobs SET analysis=? WHERE id=?", (json.dumps({"analysis": a, "docs": docs, "issuer": issuer}, ensure_ascii=False), rid))
                 state.db.commit()
