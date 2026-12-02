@@ -1013,6 +1013,8 @@ def hebrew_analysis(a):
         value = re.sub(r"https?://\S+", "", a.get(key, ""))
         if not value.strip() and key == "missing":
             continue
+        if re.search(r"[א-ת][\u3400-\u9fff]|[\u3400-\u9fff][א-ת]", value):
+            return False
         hebrew = len(re.findall(r"[א-ת]", value))
         latin = len(re.findall(r"[A-Za-z]", value))
         if not hebrew or (key != "title" and hebrew < latin):
@@ -1249,6 +1251,12 @@ def prefilter(state):
     return len(closed)
 
 
+def reporting_company(subject):
+    """Read only an explicit issuer prefix in the Maya mail subject."""
+    match = re.match(r"^\s*([^\r\n]{2,100}?)\s*[-–—]\s*\S", subject or "")
+    return match.group(1).strip() if match else ""
+
+
 def evaluate(state, rid, url, model, key, historical=False, documents_only=False, priority=0):
     context = {}
     cached_docs = state.db.execute("SELECT payload FROM document_cache WHERE id=?", (rid,)).fetchone()
@@ -1299,6 +1307,11 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
     if facts:
         parts.insert(0, {"text": "רקע היסטורי בלבד – נתוני החברה מדיווחים קודמים: " + json.dumps(facts, ensure_ascii=False)})
     official_title = context.get("title", "")
+    # The authorized Maya email identifies the listed issuer, not a subsidiary in an annex.
+    issuer_name = reporting_company(subject[0] if subject else "")
+    if issuer_name:
+        parts.insert(0, {"text": "החברה הציבורית המדווחת לפי הודעת מאיה: " + issuer_name +
+            ". נתח את ההשפעה על חברה זו. הבחן בינה לבין חברה בת או חברת פרויקט; אין לייחס לה את מלוא הסכומים בלי חלק החזקה מאומת."})
     parts.insert(0, {"text": "כותרת רשמית במאיה: " + official_title})
     try:
         a = analyze_with_backup(state, parts, previous, model, key, priority)
@@ -1318,6 +1331,8 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
         docs = list(dict.fromkeys(docs + cited))
     if context.get("title") and re.search(r"[א-ת]", context["title"]):
         a["title"] = context["title"]
+    if issuer_name:
+        a["company"] = issuer_name
     return a, docs, issuer
 
 
