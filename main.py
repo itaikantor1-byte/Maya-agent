@@ -1307,21 +1307,21 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
     if cached_docs:
         saved_docs = json.loads(cached_docs[0])
         docs, parts, context = saved_docs['docs'], saved_docs['parts'], saved_docs['context']
-        if any("inlineData" in p for p in parts) and len(cached_docs[0]) > 300000:
+        if not saved_docs.get("compacted") and any("inlineData" in p for p in parts) and len(cached_docs[0]) > 300000:
             # Documents cached before compaction existed: compact once and keep the small version.
             parts, note = extract.compact_parts(parts, int(os.getenv("ANALYSIS_MAX_CHARS", "60000")))
             if note:
                 parts.insert(0, {"text": note})
             with state.db:
                 state.db.execute("UPDATE document_cache SET payload=? WHERE id=?", (json.dumps(
-                    {'docs': docs, 'parts': parts, 'context': context}, ensure_ascii=False), rid))
+                    {'docs': docs, 'parts': parts, 'context': context, 'compacted': True}, ensure_ascii=False), rid))
             LOG.info("Report %s cached documents compacted chars_after=%d", rid, len(json.dumps(parts)))
     else:
         with DOCUMENT_LOCK:
             docs, parts = collect_documents(url, context)
         with state.db:
             state.db.execute("INSERT OR REPLACE INTO document_cache VALUES (?,?)", (rid,
-                json.dumps({'docs': docs, 'parts': parts, 'context': context}, ensure_ascii=False)))
+                json.dumps({'docs': docs, 'parts': parts, 'context': context, 'compacted': True}, ensure_ascii=False)))
             state.db.execute("DELETE FROM document_cache WHERE rowid NOT IN (SELECT rowid FROM document_cache ORDER BY rowid DESC LIMIT 30)")
     issuer = context.get("issuer", "")
     previous, facts = company_context(state, issuer, rid) if issuer else ({}, [])
