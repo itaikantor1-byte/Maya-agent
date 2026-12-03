@@ -35,13 +35,14 @@ ROUTINE = [
     ("report_date", r"מועד צפוי לפרסום|מועד (?:פרסום|הפרסום) (?:ה)?דוחות"),
     ("reporting_policy", r"מדיניות דיווח"),
     ("typo_correction", r"טעות סופר"),
+    ("translation", r"translated version|English translation|תרגום (?:נוחות )?(?:לאנגלית|באנגלית)"),
     ("periodic_rating_review", r"בחינה תקופתית"),
     ("officer_change",
      r"מינוי (?:דח\"צ|דירקטור|דירקטורית|רואה חשבון|רו\"ח|מבקר(?:ת)? פנים|מזכיר(?:ת)? חברה)|"
      r"סיום כהונ|חידוש כהונ|הארכת כהונ"),
 ]
 ROUTINE = [(name, re.compile(pattern, re.I)) for name, pattern in ROUTINE]
-STRONG = {"report_date", "typo_correction", "security_identifiers", "liabilities_schedule"}
+STRONG = {"report_date", "typo_correction", "security_identifiers", "liabilities_schedule", "translation"}
 
 ROUTINE_MEETING = re.compile(r"זימון אסיפה|אסיפה (?:כללית|שנתית|מיוחדת)")
 ROUTINE_MEETING_ITEMS = re.compile(r"מינוי|כהונ|תקנון|תגמול|רואה חשבון|רו\"ח|דוחות כספיים שנתיים")

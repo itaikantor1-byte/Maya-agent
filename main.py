@@ -413,7 +413,36 @@ def api_documents(url, context=None):
             context["issuer"] = str(companies[0]["companyId"])
             context["issuer_name"] = str(companies[0].get("name") or "").strip()
         context["title"] = title
+        if len(companies) == 1 and companies[0].get("mainSecurityId"):
+            market = market_data(companies[0]["mainSecurityId"])
+            if market:
+                context["market"] = market
     return urls
+
+
+def market_data(security_id):
+    """Market value and exchange sector from the trading data Maya's report page shows. Best effort."""
+    try:
+        r = requests.get("https://maya.tase.co.il/api/v1/tradingdata", params={"securityId": str(security_id)},
+                         timeout=(10, 20), allow_redirects=False, headers={"Accept": "application/json"})
+        data = r.json() if r.status_code == 200 else {}
+        value = float(data.get("marketValue") or 0) * 1000  # Maya reports market value in thousands of shekels
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        return None
+    branch = str(data.get("fullBranchName") or "").strip()[:120]
+    if value <= 0 and not branch:
+        return None
+    return {"market_value_ils": value, "branch": branch, "date": str(data.get("eodTradeDate") or data.get("tradeDate") or "")[:10]}
+
+
+def market_text(market):
+    parts = []
+    if market.get("market_value_ils"):
+        parts.append("שווי שוק כ-" + extract.format_value(market["market_value_ils"], "ILS")
+                     + (f" (נכון ל-{market['date']})" if market.get("date") else ""))
+    if market.get("branch"):
+        parts.append("ענף בבורסה: " + market["branch"])
+    return "נתוני שוק ממאיה (בסיס להשוואת גודל ולזיהוי סקטור): " + "; ".join(parts)
 
 
 HEAVY_RESOURCES = {"image", "font", "media"}
@@ -483,17 +512,32 @@ def collect_documents(url, context=None):
         raise Retryable("no original documents")
     parts = []
     total = 0
+    skipped = []
     for doc in sorted(urls):
-        part = download(doc)
+        try:
+            part = download(doc)
+        except Retryable as exc:
+            if str(exc) != "document exceeds byte limit" or len(urls) == 1:
+                raise
+            skipped.append(doc)  # one huge appendix must not block the whole report
+            continue
         total += len(json.dumps(part))
         if total > 18 * 1024 * 1024:
             raise Retryable("combined document limit")
         parts.extend([{"text": "מקור: " + doc}, part])
+    if skipped and not parts:
+        raise Retryable("document exceeds byte limit")
+    if skipped:
+        LOG.info("Report %s skipped %d oversized attachments", report_id(url), len(skipped))
     compact, note = extract.compact_parts(parts, int(os.getenv("ANALYSIS_MAX_CHARS", "60000")))
+    if skipped:
+        note = (note + " " if note else "") + "מסמכים גדולים מדי שלא נכללו: " + ", ".join(skipped)
     LOG.info("Report %s compacted chars_before=%d chars_after=%d", report_id(url), total,
              len(json.dumps(compact)))
     if note:
         compact.insert(0, {"text": note})
+    if context is not None and context.get("market"):
+        compact.insert(0, {"text": market_text(context["market"])})
     if context is not None and context.get("xbrl_url"):
         try:
             xbrl = extract.parse_xbrl(download_xbrl(context["xbrl_url"]), context["xbrl_url"])
@@ -525,6 +569,7 @@ SYSTEM = '''כל עדכון שעיקרו נושאי משרה בכל חברה (מ
 העדפות סינון מחייבות: בנושא אג״ח התריע רק על גיוס אג״ח מהותי כלכלית ביחס לחברה, כולל תוצאות גיוס מהותי והרחבת סדרה מהותית. עצם ההנפקה או סכום גדול אינם מוכיחים מהותיות: בחן היקף מול חוב ונזילות החברה, עלות ותנאי המימון והשימוש בתמורה לפי נתונים מאומתים בלבד. כל דיווח אחר שעיקרו אג״ח (ריבית, פדיון, דירוג, נאמן, אסיפות מחזיקים, שעבודים ושינויים טכניים) הוא not_material לפי העדפת המשתמש. אל תתריע על תוצאות גיוס הון מניות או הודעות מועד פרסום דוחות. דוח כספי או אירוע עסקי עצמאי אינו נפסל רק מפני שמוזכר בו אג״ח. אם חסר מקור הנחוץ להכרעה החזר unknown. תוצאות גיוס שכבר דווח אינן התראה חדשה אלא אם חל שינוי מהותי.
 בקרת עובדות לפני החזרת הפלט: חתימת נושא משרה בסוף דיווח מאיה היא חתימה על הדיווח, לא ראיה שחתם על העסקה ולא נימוק למהותיות. קרא הערות שוליים לזיהוי לקוח קיים/חדש. שמור על זמני הפועל בתשלומים: מקדמה ששולמה אינה תשלום עתידי; ציין מועד אספקה ותנאי תשלום היתרה כפי שדווחו. הזמנה היא צבר ולא הכנסה שכבר הוכרה. לפני הכללת פריט ב-missing בדוק אם הוא מופיע בטקסט, בטבלאות או בהערות; הבחן בין מועד מותנה לבין תאריך ודאי, בין נתון שלא הוצג בקטעים לבין נתון שלא פורסם. במצגות נדל״ן בדוק גם טבלאות נספח: מכירות ושיעור שיווק, יתרת עלויות להשלמה ו-FFO; אל תכריז על נתונים אלה כחסרים אם הם מופיעים. בחר 3–5 מנועי ערך והצג גם הרעה מהותית בתזרים או ב-FFO לצד צמיחה ב-NOI וברווח משערוכים.
 כל התראה חייבת להיות בעברית: תרגם גם כותרת אנגלית לעברית, וכתוב תקציר, חשיבות, סיכונים ומידע חסר בעברית. מותר לשמור שמות חברות, סימולים ומונחים כמו EBITDA באנגלית בלבד כשנדרש. אין להחזיר פסקאות באנגלית גם אם כל מסמכי המקור באנגלית.
+unknown רק כאשר המסמכים עצמם לא קריאים או חסרים את תוכן האירוע. אם האירוע ברור וחסרים רק נתוני בסיס על גודל החברה, הכרע material או not_material לפי שיקול דעתך ושווי השוק שסופק, קבע confidence נמוכה והסבר מה חסר. אל תחזיר unknown רק בגלל חוסר בנתוני בסיס.
 כלל ביטוח מדויק: material רק כאשר הדיווח עצמו קובע שחברת ביטוח או קבוצת ביטוח נהייתה או חדלה להיות בעלת עניין (למשל "החל להיות בעל עניין" או "חדל להיות בעל עניין"). רישום למסחר, הקצאה פרטית, הצעת מכר או שינוי אחוזים של מחזיק שמעמדו לא השתנה אינם שינוי מעמד ואינם מהותיים מכוח כלל זה; בהם הכרע לפי המהות הכלכלית בלבד.
 בעסקאות (רכישה, מכירה, מיזוג, הסכם או חוזה, זכייה במכרז, הזמנה) נתח: התמורה ותנאי התשלום; גודל העסקה ביחס לחברה (שווי שוק, הון עצמי, סך נכסים, הכנסות או EBITDA, לפי הזמין); המימון והשפעתו על החוב והנזילות; התרומה הצפויה להכנסות או לרווח; הצד שכנגד והרציונל האסטרטגי; תנאים מתלים ולוח זמנים להשלמה. ציין מפורשות אם העסקה מחייבת או רק משא ומתן או מזכר הבנות.
 העדפת המשתמש מחייבת התראה כאשר חברת ביטוח או קבוצת ביטוח נהייתה או חדלה להיות בעלת עניין בחברה המדווחת. לכל אירוע חדש ומאומת כזה החזר material גם אם אין השפעה על הרווח או השליטה. זהה את המחזיק מתוך הטופס גם כאשר כותרתו כללית. בדיווח התאמת החזקות קרא במפורש גם את ההערות שמתחת לטבלה, כולל הערות על 13G. יתרת פתיחה אפס לבדה אינה ראיה לשינוי מעמד. הבחן בין החברה המדווחת למחזיק והבחן בין שינוי מעמד לשינוי אחוזי החזקה בלבד. אל תניח מכירה או רכישה אם הסיבה היא דילול, שינוי מכנה או חסרה. ציין את הכיוון ואת שיעורי ההון וההצבעה לפני ואחרי כאשר דווחו. תרגום או חזרה ללא שינוי נותרים duplicate.
@@ -1023,7 +1068,7 @@ def analyze_with_backup(state, parts, previous, model, key, priority=0):
 def excluded_notice(title):
     title = re.sub(r'[״“”]', '"', title or "")
     # Exclude officer-only notices for all companies; mixed ownership needs sources.
-    officer = re.search(r'נושאי\s+משרה|נושא\s+משרה|נושאת\s+משרה|מנכ["״]ל|סמנכ["״]ל|דירקטור|office\s*holders?|officers?|directors?|\bCEO\b|\bCFO\b', title, re.I)
+    officer = re.search(r'נושאי\s+משרה|נושא\s+משרה|נושאת\s+משרה|מנכ["״]ל|סמנכ["״]ל|דירקטור|office\s*holders?|officers?|directors?|\bCEO\b|\bCFO\b|\bFORM\s*4\b', title, re.I)
     independent_event = re.search(r'דוח(?:ות)?\s*(?:רבעו|כספי)|תוצאות\s+כספיות|מיזוג|שינוי שליטה|עסקה|רכיש|מכירת|הסכם|earnings|financial results|merger|acquisition|transaction', title, re.I)
     mixed_ownership = re.search(r'בעלי?\s+עניין|בעלת\s+עניין|interested part|shareholders?', title, re.I)
     if officer and not independent_event and not mixed_ownership and not insurance_transition(title):
@@ -1101,7 +1146,8 @@ def validate_analysis(a, previous):
         raise ValueError("oversized result")
 
 
-DEAL = re.compile(r"מיזוג|רכיש|עסקה|עסקת|הסכם|חוזה|התקשרות|מכירת|הזמנה|זכי(?:ה|יה) במכרז|merger|acquisition|contract|agreement", re.I)
+DEAL = re.compile(r"מיזוג|רכיש|רכ['׳]|הצעת רכש|עסקה|עסקת|הסכם|חוזה|התקשרות|מכירת|מכר(?!ז)|הזמנה|זכי(?:ה|יה) במכרז|"
+                  r"השליטה ב|רכישת שליטה|merger|acquisition|contract|agreement|tender offer", re.I)
 FINANCIAL = re.compile(r"דוח(?:ות)?\s*(?:כספי|רבעו|תקופת|שנתי)|תוצאות(?:יה)?\s+ה?כספיות|financial\s+(?:results|statements)|earnings|quarterly\s+results", re.I)
 
 
@@ -1567,10 +1613,11 @@ def process(state, model, key, documents_only=False):
             else:
                 with state.db:
                     state.db.execute("UPDATE jobs SET status='unverified', attempts=attempts+1 WHERE id=?", (rid,))
-                    if not notice and (insurance_transition(subject or "") or (stage == "documents" and re.search(
+                    if not notice and (insurance_transition(subject or "") or event_kind(subject) in ("deal", "financial") or (stage == "documents" and re.search(
                         r"תוצאותיה הכספיות|תוצאות כספיות|שינוי שליטה|הסכם (?:מחייב|מהותי)|מיזוג|רכישת שליטה|עדכון תחזית|אזהרת רווח|הורדת דירוג|הסדר חוב", subject or ""
                     ))):
-                        message = f"⚠️ דיווח בעל פוטנציאל מהותי — המסמך לא אומת\n{subject}\n{date}\n{url}"
+                        reason = "המסמך לא נפתח" if stage == "documents" else "הניתוח לא הושלם"
+                        message = f"⚠️ דיווח בעל פוטנציאל מהותי — {reason}, יש לבדוק ידנית\n{subject}\n{date}\n{url}"
                         state.db.execute("INSERT OR IGNORE INTO outbox(id,text) VALUES (?,?)", ("access:" + rid, message))
                         state.db.execute("UPDATE jobs SET notice=1 WHERE id=?", (rid,))
 

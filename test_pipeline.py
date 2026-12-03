@@ -48,7 +48,7 @@ class PipelineTests(unittest.TestCase):
             browser.assert_not_called()
         self.assertEqual(urls, {"https://mayafiles.tase.co.il/rhtm/1784001-1785000/H1784922.htm",
                                 "https://mayafiles.tase.co.il/rpdf/1784001-1785000/P1784922-00.pdf"})
-        self.assertEqual(context, {"issuer": "715", "title": "דוח רבעון 3 לשנת 2026",
+        self.assertEqual(context, {"issuer": "715", "issuer_name": "אזורים", "title": "דוח רבעון 3 לשנת 2026",
                                    "xbrl_url": "https://mayafiles.tase.co.il/xbrl/1784001-1785000/X1784922.xbrl"})
 
     def test_api_failure_falls_back_to_browser(self):
@@ -115,6 +115,69 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(h['pending'], 1)
         self.assertEqual(h['closed_by_rule'], {'dormant_shares': 1})
         self.assertEqual(h['provider_cooldown_seconds'], {})
+
+
+class UnverifiedFixTests(unittest.TestCase):
+    def setUp(self):
+        self.state = main.State(':memory:')
+        self.network = patch('requests.sessions.Session.request', side_effect=AssertionError('network forbidden'))
+        self.network.start()
+
+    def tearDown(self):
+        self.network.stop()
+        self.state.db.close()
+
+    def test_market_value_in_thousands_and_sector(self):
+        trading = Mock(status_code=200)
+        trading.json.return_value = {"marketValue": 4752576, "fullBranchName": "ריאלי-מסחר ושרותים-רשתות שיווק",
+                                     "eodTradeDate": "02/12/2026"}
+        with patch.object(main.requests, 'get', return_value=trading):
+            m = main.market_data(1104249)
+        self.assertEqual(m["market_value_ils"], 4752576000)
+        text = main.market_text(m)
+        self.assertIn("4.75 מיליארד", text)
+        self.assertIn("רשתות שיווק", text)
+
+    def test_market_data_failure_is_harmless(self):
+        with patch.object(main.requests, 'get', side_effect=main.requests.ConnectionError()):
+            self.assertIsNone(main.market_data(1))
+
+    def test_oversized_attachment_skipped_not_fatal(self):
+        urls = {"https://mayafiles.tase.co.il/a.htm", "https://mayafiles.tase.co.il/b.pdf"}
+        def fake(doc):
+            if doc.endswith("b.pdf"):
+                raise main.Retryable("document exceeds byte limit")
+            return {"text": "דיווח " * 50}
+        with patch.object(main, 'api_documents', return_value=urls), patch.object(main, 'download', side_effect=fake):
+            docs, parts = main.collect_documents(URL, {})
+        text = " ".join(p.get("text", "") for p in parts)
+        self.assertIn("גדולים מדי", text)
+        self.assertIn("דיווח", text)
+
+    def test_unfinished_deal_gets_manual_check_notice(self):
+        self.state.db.execute("INSERT INTO jobs(id,subject,url,attempts) VALUES ('9','חברה-השלמת הצעת רכש למניות','u9',2)")
+        self.state.db.execute("INSERT INTO timing(id,received) VALUES ('9',?)", (time.time(),))
+        self.state.db.commit()
+        with patch.object(main, 'evaluate', side_effect=main.AnalysisFailure("x")):
+            main.process(self.state, 'model', 'key')
+        status = self.state.db.execute("SELECT status FROM jobs WHERE id='9'").fetchone()[0]
+        notice = self.state.db.execute("SELECT text FROM outbox WHERE id='access:9'").fetchone()
+        self.assertEqual(status, 'unverified')
+        self.assertIn("הניתוח לא הושלם", notice[0])
+
+    def test_deal_patterns_from_missed_reports(self):
+        for subject in ["חברה לישראל-השלמת הצעת רכש למניות AKVA- החברה מכרב את כל החזקותי ב- AKVA",
+                        "מימון ישיר קב-חברת הבת השלימה רכ' השליטה בסיגמא סיטי מימון נדלן",
+                        "קווליטאו-קיבלה הזמנה בהיקף של כ-1.6 מ'$ ,מלקוח באסיה",
+                        "מעבדות רפא-התקשרות בהסכם לרכישת תיקי רישום וידע של תכשירים"]:
+            self.assertEqual(main.event_kind(subject), "deal", subject)
+        self.assertNotEqual(main.event_kind("מבנה-תוצאות מכרז מוסדי בק\"ע הנפקת אגח כה לציבור"), "deal")
+
+    def test_translations_and_form4_skipped(self):
+        import rules
+        self.assertEqual(rules.classify("מנורה מב החזקות-The Menora Mivtachim Ltd. 2026 Q3 Financial Report - translated version")[0], "routine")
+        self.assertTrue(main.excluded_notice("נאייקס-FORM 4-שינוי החזקות ב\"ע/נ.משרה-Server Michal"))
+        self.assertIn("אל תחזיר unknown רק בגלל חוסר בנתוני בסיס", main.SYSTEM)
 
 
 if __name__ == '__main__':
