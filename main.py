@@ -63,6 +63,10 @@ class Retryable(Exception):
     pass
 
 
+class AnalysisUnresolved(Retryable):
+    """A completed model response could not establish materiality."""
+
+
 class NeedsModel(Exception):
     pass
 
@@ -168,9 +172,9 @@ class State:
         self.db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (key, str(value)))
         self.db.commit()
 
-    def retry(self, rid):
+    def retry(self, rid, delay=900):
         self.db.execute("UPDATE jobs SET attempts=attempts+1, due=? WHERE id=?",
-                        (time.time() + 900, rid))
+                        (time.time() + delay, rid))
         self.db.commit()
 
 
@@ -519,6 +523,7 @@ def download_xbrl(url):
 
 SYSTEM = '''כל עדכון שעיקרו נושאי משרה בכל חברה (מינוי, פרישה, סיום כהונה, שכר, תגמול או שינוי אחזקות), לרבות מנכ״ל ודירקטור, הוא not_material לפי העדפת המשתמש. אם יש אירוע עסקי מהותי עצמאי או שינוי מעמד מאומת של חברת ביטוח, הערך אותו בנפרד ואל תפסול בגלל אזכור נושא משרה.
 העדפות סינון מחייבות: בנושא אג״ח התריע רק על גיוס אג״ח מהותי כלכלית ביחס לחברה, כולל תוצאות גיוס מהותי והרחבת סדרה מהותית. עצם ההנפקה או סכום גדול אינם מוכיחים מהותיות: בחן היקף מול חוב ונזילות החברה, עלות ותנאי המימון והשימוש בתמורה לפי נתונים מאומתים בלבד. כל דיווח אחר שעיקרו אג״ח (ריבית, פדיון, דירוג, נאמן, אסיפות מחזיקים, שעבודים ושינויים טכניים) הוא not_material לפי העדפת המשתמש. אל תתריע על תוצאות גיוס הון מניות או הודעות מועד פרסום דוחות. דוח כספי או אירוע עסקי עצמאי אינו נפסל רק מפני שמוזכר בו אג״ח. אם חסר מקור הנחוץ להכרעה החזר unknown. תוצאות גיוס שכבר דווח אינן התראה חדשה אלא אם חל שינוי מהותי.
+בקרת עובדות לפני החזרת הפלט: חתימת נושא משרה בסוף דיווח מאיה היא חתימה על הדיווח, לא ראיה שחתם על העסקה ולא נימוק למהותיות. קרא הערות שוליים לזיהוי לקוח קיים/חדש. שמור על זמני הפועל בתשלומים: מקדמה ששולמה אינה תשלום עתידי; ציין מועד אספקה ותנאי תשלום היתרה כפי שדווחו. הזמנה היא צבר ולא הכנסה שכבר הוכרה. לפני הכללת פריט ב-missing בדוק אם הוא מופיע בטקסט, בטבלאות או בהערות; הבחן בין מועד מותנה לבין תאריך ודאי, בין נתון שלא הוצג בקטעים לבין נתון שלא פורסם. במצגות נדל״ן בדוק גם טבלאות נספח: מכירות ושיעור שיווק, יתרת עלויות להשלמה ו-FFO; אל תכריז על נתונים אלה כחסרים אם הם מופיעים. בחר 3–5 מנועי ערך והצג גם הרעה מהותית בתזרים או ב-FFO לצד צמיחה ב-NOI וברווח משערוכים.
 כל התראה חייבת להיות בעברית: תרגם גם כותרת אנגלית לעברית, וכתוב תקציר, חשיבות, סיכונים ומידע חסר בעברית. מותר לשמור שמות חברות, סימולים ומונחים כמו EBITDA באנגלית בלבד כשנדרש. אין להחזיר פסקאות באנגלית גם אם כל מסמכי המקור באנגלית.
 כלל ביטוח מדויק: material רק כאשר הדיווח עצמו קובע שחברת ביטוח או קבוצת ביטוח נהייתה או חדלה להיות בעלת עניין (למשל "החל להיות בעל עניין" או "חדל להיות בעל עניין"). רישום למסחר, הקצאה פרטית, הצעת מכר או שינוי אחוזים של מחזיק שמעמדו לא השתנה אינם שינוי מעמד ואינם מהותיים מכוח כלל זה; בהם הכרע לפי המהות הכלכלית בלבד.
 בעסקאות (רכישה, מכירה, מיזוג, הסכם או חוזה, זכייה במכרז, הזמנה) נתח: התמורה ותנאי התשלום; גודל העסקה ביחס לחברה (שווי שוק, הון עצמי, סך נכסים, הכנסות או EBITDA, לפי הזמין); המימון והשפעתו על החוב והנזילות; התרומה הצפויה להכנסות או לרווח; הצד שכנגד והרציונל האסטרטגי; תנאים מתלים ולוח זמנים להשלמה. ציין מפורשות אם העסקה מחייבת או רק משא ומתן או מזכר הבנות.
@@ -1512,7 +1517,7 @@ def process(state, model, key, documents_only=False):
                 stage = "analysis"
                 if a["decision"] == "unknown":
                     LOG.warning("Report %s analysis_unresolved decision=unknown provider=%s; not a non-material classification", rid, a.get("provider", "unknown"))
-                    raise Retryable("model could not verify content")
+                    raise AnalysisUnresolved("model could not verify content")
                 state.db.execute("UPDATE jobs SET analysis=? WHERE id=?", (json.dumps({"analysis": a, "docs": docs, "issuer": issuer}, ensure_ascii=False), rid))
                 state.db.commit()
             with state.db:
@@ -1558,7 +1563,7 @@ def process(state, model, key, documents_only=False):
             # Never log exception strings: HTTP clients may include token-bearing URLs.
             LOG.warning("Report %s failed at %s (%s), attempt %d", rid, stage, type(exc).__name__, attempts + 1)
             if attempts + 1 < 3:
-                state.retry(rid)
+                state.retry(rid, delay=60 if isinstance(exc, AnalysisUnresolved) else 900)
             else:
                 with state.db:
                     state.db.execute("UPDATE jobs SET status='unverified', attempts=attempts+1 WHERE id=?", (rid,))
