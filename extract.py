@@ -1,0 +1,207 @@
+"""Local extraction without AI: XBRL key figures and a compact text view of report documents."""
+import base64
+import io
+import re
+import xml.etree.ElementTree as ET
+
+# ifrs-full element -> Hebrew label. Order is the order shown in alerts.
+XBRL_FIELDS = [
+    ("Revenue", "הכנסות"),
+    ("GrossProfit", "רווח גולמי"),
+    ("ProfitLossFromOperatingActivities", "רווח תפעולי"),
+    ("ProfitLossBeforeTax", "רווח לפני מס"),
+    ("ProfitLoss", "רווח נקי"),
+    ("ProfitLossAttributableToOwnersOfParent", "רווח נקי לבעלי המניות"),
+    ("BasicEarningsLossPerShare", "רווח למניה (בסיסי)"),
+    ("CashFlowsFromUsedInOperatingActivities", "תזרים מפעילות שוטפת"),
+    ("Assets", "סך מאזן"),
+    ("Equity", "הון עצמי"),
+    ("EquityAttributableToOwnersOfParent", "הון עצמי לבעלי המניות"),
+    ("Liabilities", "סך התחייבויות"),
+    ("CurrentAssets", "נכסים שוטפים"),
+    ("CurrentLiabilities", "התחייבויות שוטפות"),
+]
+CURRENCY = {"ILS": "₪", "USD": "$", "EUR": "€", "GBP": "£"}
+
+
+def _local(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def parse_xbrl(data, source):
+    """Return {"company", "period", "facts": [...]} from a Maya XBRL instance, or None."""
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return None
+    contexts, units = {}, {}
+    for el in root:
+        name = _local(el.tag)
+        if name == "context":
+            period = {_local(p.tag): (p.text or "").strip() for p in el.iter() if _local(p.tag) in ("startDate", "endDate", "instant")}
+            scenario = any(_local(x.tag) in ("scenario", "segment") for x in el.iter())
+            contexts[el.get("id")] = (period, scenario)
+        elif name == "unit":
+            measure = next((m.text or "" for m in el.iter() if _local(m.tag) == "measure"), "")
+            units[el.get("id")] = measure.split(":")[-1].strip()
+    values, company, statement_period = {}, "", ""
+    for el in root:
+        name, text = _local(el.tag), (el.text or "").strip()
+        if name == "ShortNameAtTelAvivStockExchangeOfReportingEntity" and text:
+            company = text
+        if name in ("InterimFinancialStatementsForPeriod", "PeriodicFinancialStatementsForYear") and text:
+            statement_period = text
+        if "ifrs.org" not in el.tag or not text:
+            continue
+        ctx = contexts.get(el.get("contextRef"))
+        if not ctx or ctx[1] or name in values:
+            continue
+        try:
+            number = float(text)
+        except ValueError:
+            continue
+        values[name] = (number, ctx[0], units.get(el.get("unitRef"), ""))
+    if not values:
+        return None
+    facts = []
+    for key, label in XBRL_FIELDS:
+        if key not in values:
+            continue
+        number, period, unit = values[key]
+        facts.append({"metric": label, "value": format_value(number, unit, per_share=key.endswith("PerShare")),
+                      "period": period_text(period), "scope": "מאוחד", "source": source, "page": "XBRL"})
+    revenue = values.get("Revenue", (0,))[0]
+    for key, label in (("GrossProfit", "שיעור רווח גולמי"), ("ProfitLossFromOperatingActivities", "שיעור רווח תפעולי"),
+                       ("ProfitLoss", "שיעור רווח נקי")):
+        if key in values and revenue > 0:
+            facts.append({"metric": label, "value": f"{values[key][0] / revenue * 100:.1f}%",
+                          "period": period_text(values[key][1]), "scope": "חישוב מקומי מנתוני XBRL",
+                          "source": source, "page": "XBRL"})
+    if "Equity" in values and values.get("Assets", (0,))[0] > 0:
+        facts.append({"metric": "הון עצמי למאזן", "value": f"{values['Equity'][0] / values['Assets'][0] * 100:.1f}%",
+                      "period": period_text(values["Equity"][1]), "scope": "חישוב מקומי מנתוני XBRL",
+                      "source": source, "page": "XBRL"})
+    return {"company": company, "period": statement_period, "facts": facts}
+
+
+def format_value(number, unit, per_share=False):
+    symbol = CURRENCY.get(unit, unit)
+    if per_share:
+        return f"{number:g} {symbol}".strip()
+    if abs(number) >= 1e9:
+        return f"{number / 1e9:,.2f} מיליארד {symbol}".strip()
+    if abs(number) >= 1e6:
+        return f"{number / 1e6:,.1f} מיליון {symbol}".strip()
+    return f"{number:,.0f} {symbol}".strip()
+
+
+def period_text(period):
+    if period.get("startDate") and period.get("endDate"):
+        return f"{period['startDate']} עד {period['endDate']}"
+    return "ליום " + period.get("instant", "")
+
+
+def fact_sheet(xbrl):
+    lines = [f"• {f['metric']}: {f['value']}" for f in xbrl["facts"]]
+    return "\n".join(lines)
+
+
+KEY_TERMS = re.compile(
+    r"תחזית|אירועים מהותיים|אירועים לאחר|אירועים בתקופת|עיקרי|תמצית|הסבר(?:י)? הדירקטוריון|מצב עסקי|"
+    r"הכנסות|רווח גולמי|רווח תפעולי|רווח נקי|EBITDA|NOI|FFO|תפוסה|LTV|שיעור היוון|CSM|סולבנסי|כושר פירעון|"
+    r"תשואה להון|ROE|NIM|הפרש(?:ה|ות) להפסדי אשראי|CET1|הון עצמי|חוב (?:פיננסי )?נטו|צבר|הזמנות|"
+    r"מגה ?וואט|MW|MWh|דירות|נמכרו|קצב מכירות|חוזים|הסכם|רכישה|מיזוג|דיבידנד|אמות מידה|תזרים|נזילות|מימון|"
+    r"חנויות זהות|סניפים זהים|same.?store|SSS|למ\"ר|ARPU|מנויים|נטישה|RevPAR|ADR|book.?to.?bill|"
+    r"NAV|רזרבות|הפקה|ניסוי|תפוסה|יחס יעילות|עסקים חדשים|יחס משולב|"
+    r"צבירה נטו|צבירות נטו|נכסים מנוהלים|פיקדונות הציבור|משכנתאות|LCR|כיסוי נזילות|מדיניות דיבידנד|יעד הדירקטוריון", re.I)
+
+
+def pdf_pages(part):
+    """Text of every PDF page, or None when the PDF cannot be read as text (scanned)."""
+    from pypdf import PdfReader
+    try:
+        reader = PdfReader(io.BytesIO(base64.b64decode(part["inlineData"]["data"])))
+        pages = [page.extract_text() or "" for page in reader.pages]
+    except Exception:
+        return None
+    readable = sum(len(re.sub(r"\s", "", p)) >= 40 for p in pages)
+    if not pages or readable < max(1, len(pages) // 2):
+        return None
+    return pages
+
+
+def first_pages_pdf(part, count):
+    """A smaller PDF holding the first pages, for visual analysis of scanned documents."""
+    from pypdf import PdfReader, PdfWriter
+    reader = PdfReader(io.BytesIO(base64.b64decode(part["inlineData"]["data"])))
+    if len(reader.pages) <= count:
+        return part
+    writer = PdfWriter()
+    for page in reader.pages[:count]:
+        writer.add_page(page)
+    out = io.BytesIO()
+    writer.write(out)
+    return {"inlineData": {"mimeType": "application/pdf", "data": base64.b64encode(out.getvalue()).decode()}}
+
+
+def compact_parts(parts, budget=60000, scanned_pages=20):
+    """Text-first view of the documents within a character budget.
+
+    Keeps every "מקור:" line (used to validate cited facts), all HTML text, the opening pages of
+    each PDF and then the pages with the most financial key terms, in document order.
+    Returns (parts, note) where note says how much was left out.
+    """
+    blocks = []   # (source, page_or_None, text)
+    scanned = []
+    source = ""
+    for part in parts:
+        if "text" in part:
+            if part["text"].startswith("מקור: "):
+                source = part["text"]
+            else:
+                blocks.append((source, None, part["text"]))
+            continue
+        pages = pdf_pages(part)
+        if pages is None:
+            scanned.append((source, first_pages_pdf(part, scanned_pages)))
+        else:
+            blocks.extend((source, number, text) for number, text in enumerate(pages, 1))
+    total_pages = sum(1 for b in blocks if b[1])
+    chosen = set()
+    used = 0
+    def take(index):
+        nonlocal used
+        text = blocks[index][2]
+        if index in chosen or used + len(text) > budget:
+            return
+        chosen.add(index)
+        used += len(text)
+    for i, (_, page, _) in enumerate(blocks):
+        if page is None or page <= 4:
+            take(i)
+    ranked = sorted((i for i, b in enumerate(blocks) if b[1] and b[1] > 4),
+                    key=lambda i: -len(KEY_TERMS.findall(blocks[i][2])))
+    for i in ranked:
+        take(i)
+    for i, (_, page, text) in enumerate(blocks):
+        if page is None and i not in chosen:
+            chosen.add(i)
+            blocks[i] = (blocks[i][0], None, text[:max(2000, budget - used)])
+    out, last = [], None
+    for i, (src, page, text) in enumerate(blocks):
+        if i not in chosen:
+            continue
+        if src != last:
+            out.append({"text": src})
+            last = src
+        out.append({"text": (f"עמוד {page}\n" if page else "") + text})
+    for src, part in scanned:
+        out.extend([{"text": src}, part])
+    kept_pages = sum(1 for i in chosen if blocks[i][1])
+    note = ""
+    if kept_pages < total_pages:
+        note = (f"הערה: הוצגו {kept_pages} מתוך {total_pages} עמודי PDF, שנבחרו לפי רלוונטיות פיננסית. "
+                "אם נתון חסר ייתכן שהוא בעמוד שלא הוצג: כתוב שהוא לא נמצא בקטעים שהוצגו ואל תסיק שאינו קיים.")
+    if scanned:
+        note += f" {len(scanned)} מסמכים סרוקים הוצגו כתמונה ({scanned_pages} עמודים ראשונים לכל היותר)."
+    return out, note.strip()
