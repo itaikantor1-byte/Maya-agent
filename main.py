@@ -10,6 +10,8 @@ import logging
 import os
 import re
 import signal
+import subprocess
+import sys
 import sqlite3
 import threading
 import time
@@ -521,7 +523,8 @@ def download_xbrl(url):
     return data
 
 
-SYSTEM = '''בעסקה רב-שלבית הפרד סכום ראשוני, השקעה מותנית, אופציה והתחייבות למימון המשך. אל תציג סכום מותנה כאילו כבר הושקע או כהתחייבות בלתי מותנית. אם השקעת המשך חובה בהצלחה אך רשות בכישלון, ציין זאת במדויק ולא כאופציה כללית. אל תציג סכום השלבים הידועים כתקרת החשיפה כשקיימת התחייבות נוספת למימון פעילות ללא סכום קבוע; ציין שהיקפה אינו נקוב. הפרד השקעה הונית מהלוואת בעלים והסבר בטוחות ותנאי פירעון לפי המקור.
+SYSTEM = '''בקרת יחידות וחשבון: שער באגורות אינו מחיר בשקלים; 999 אגורות הן 9.99 ש״ח. העתק מספרים מהמקור בלי להפוך סדר ספרות בטקסט עברי, ובדוק שסכומי מטבע חלופיים וחלק חברה עקביים עם הנתונים המדווחים. אם קיימת סתירה, ציין אותה במקום להמציא תיקון או שער חליפין. בבעלי עניין, קרא את סעיף הפרטים הנוספים: חברה בת יכולה לחדול להיות בעלת עניין בגלל ירידת ההחזקה המצרפית של הקבוצה גם אם החזקתה שלה נמוכה מ-5% לפני ואחרי. אל תמציא שיעור קודם, חציית סף, אובדן שליטה או השפעה על דירוג; יתרה שלילית של עושה שוק היא יתרה טכנית ואינה מעמד בעל עניין.
+בעסקה רב-שלבית הפרד סכום ראשוני, השקעה מותנית, אופציה והתחייבות למימון המשך. אל תציג סכום מותנה כאילו כבר הושקע או כהתחייבות בלתי מותנית. אם השקעת המשך חובה בהצלחה אך רשות בכישלון, ציין זאת במדויק ולא כאופציה כללית. אל תציג סכום השלבים הידועים כתקרת החשיפה כשקיימת התחייבות נוספת למימון פעילות ללא סכום קבוע; ציין שהיקפה אינו נקוב. הפרד השקעה הונית מהלוואת בעלים והסבר בטוחות ותנאי פירעון לפי המקור.
 כל עדכון שעיקרו נושאי משרה בכל חברה (מינוי, פרישה, סיום כהונה, שכר, תגמול או שינוי אחזקות), לרבות מנכ״ל ודירקטור, הוא not_material לפי העדפת המשתמש. אם יש אירוע עסקי מהותי עצמאי או שינוי מעמד מאומת של חברת ביטוח, הערך אותו בנפרד ואל תפסול בגלל אזכור נושא משרה.
 העדפות סינון מחייבות: בנושא אג״ח התריע רק על גיוס אג״ח מהותי כלכלית ביחס לחברה, כולל תוצאות גיוס מהותי והרחבת סדרה מהותית. עצם ההנפקה או סכום גדול אינם מוכיחים מהותיות: בחן היקף מול חוב ונזילות החברה, עלות ותנאי המימון והשימוש בתמורה לפי נתונים מאומתים בלבד. כל דיווח אחר שעיקרו אג״ח (ריבית, פדיון, דירוג, נאמן, אסיפות מחזיקים, שעבודים ושינויים טכניים) הוא not_material לפי העדפת המשתמש. אל תתריע על תוצאות גיוס הון מניות או הודעות מועד פרסום דוחות. דוח כספי או אירוע עסקי עצמאי אינו נפסל רק מפני שמוזכר בו אג״ח. אם חסר מקור הנחוץ להכרעה החזר unknown. תוצאות גיוס שכבר דווח אינן התראה חדשה אלא אם חל שינוי מהותי.
 בקרת חידוש כלכלי: בדוח משלים או מתקן זהה תחילה את "עיקרי הפרטים שנוספו / הושלמו" ואת הסימונים והערות השוליים. הבחן בין השינוי החדש לבין סדר יום ונספחים החוזרים מדיווח קודם. אם השינוי היחיד הוא שכר/תגמול נושא משרה או הבהרת סוג האסיפה, החזר not_material; אל תהפוך הסכם שירותים ישן המופיע שוב לאירוע חדש. אם נוסף שינוי עסקי עצמאי, נתח אותו; אם אין די ראיה לזהות מה השתנה, החזר unknown. בשכר הבחן בין שכר קיים, הצעה קודמת והצעה מתוקנת: הפחתת הצעה מ-85,000 ל-82,500 אינה הפחתת השכר הקיים אם הוא 60,000; הצעה הטעונה אישור אינה אישור שהתקבל.
@@ -724,6 +727,58 @@ def checked_result(a, parts, previous):
     return a
 
 
+def bounded_analysis_post(url, *, headers, timeout, json):
+    """Cap OpenRouter wall time, including trickled response bodies, at four minutes.
+
+    Requests' read timeout only limits inactivity. A disposable process lets us
+    terminate the actual request, rather than leave a timed-out thread running.
+    Credentials and payload travel over stdin, never argv or a temporary file.
+    Other providers retain their existing transport behavior.
+    """
+    if urlsplit(url).hostname != "openrouter.ai":
+        return requests.post(url, headers=headers, timeout=timeout, json=json)
+    import json as codec
+    worker = '''import json, sys, requests
+request = json.load(sys.stdin)
+try:
+    response = requests.post(**request)
+    print(json.dumps({"status": response.status_code,
+                      "retry_after": response.headers.get("Retry-After", ""),
+                      "body": response.text}))
+except requests.Timeout:
+    print(json.dumps({"error": "timeout"}))
+except requests.RequestException:
+    print(json.dumps({"error": "transport"}))
+'''
+    started = time.monotonic()
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-c", worker],
+            input=codec.dumps(dict(url=url, headers=headers, timeout=timeout, json=json)),
+            capture_output=True, text=True, timeout=240, check=False)
+    except subprocess.TimeoutExpired:
+        # subprocess.run kills and reaps the child before raising.
+        LOG.warning("OpenRouter wall timeout elapsed_seconds=%.1f", time.monotonic() - started)
+        raise requests.Timeout("analysis wall timeout") from None
+    LOG.info("OpenRouter transport elapsed_seconds=%.1f", time.monotonic() - started)
+    if completed.returncode:
+        raise requests.ConnectionError("analysis transport subprocess failed")
+    try:
+        result = codec.loads(completed.stdout)
+    except ValueError:
+        raise requests.ConnectionError("invalid transport envelope") from None
+    if result.get("error") == "timeout":
+        raise requests.Timeout("analysis read timeout")
+    if result.get("error"):
+        raise requests.ConnectionError("analysis transport failed")
+    response = requests.Response()
+    response.status_code = result["status"]
+    response._content = result["body"].encode("utf-8")
+    response.encoding = "utf-8"
+    response.headers["Retry-After"] = result.get("retry_after", "")
+    return response
+
+
 def analyze_backup(parts, previous, api_key, *, openrouter=False):
     content = [{"type": "input_text", "text": "Return a JSON object as instructed. התראות קודמות להשוואה בלבד: " + json.dumps(previous, ensure_ascii=False)}]
     for i, part in enumerate(parts):
@@ -743,7 +798,7 @@ def analyze_backup(parts, previous, api_key, *, openrouter=False):
         url = "https://openrouter.ai/api/v1/responses"
         payload["model"] = "openrouter/free"
         payload["plugins"] = [{"id": "file-parser", "pdf": {"engine": "cloudflare-ai"}}]
-    response = requests.post(url, headers={"Authorization": "Bearer " + api_key},
+    response = bounded_analysis_post(url, headers={"Authorization": "Bearer " + api_key},
                              timeout=(10, 60), json=payload)
     LOG.info("%s analysis HTTP %d", "OpenRouter" if openrouter else "Backup", response.status_code)
     if not response.ok:
@@ -834,11 +889,11 @@ def analyze_chat(parts, previous, url, api_key, model, label, max_chars=0, max_t
                          {"role": "user", "content": "התראות קודמות לצורך השוואה בלבד: "
                           + json.dumps(previous, ensure_ascii=False) + "\n\n" + text}],
             "response_format": {"type": "json_object"}, "temperature": 0.1, "max_tokens": max_tokens, **(extra or {})}
-    r = requests.post(url, headers={"Authorization": "Bearer " + api_key}, timeout=(10, 180), json=body)
+    r = bounded_analysis_post(url, headers={"Authorization": "Bearer " + api_key}, timeout=(10, 180), json=body)
     if r.status_code == 400:
         # Some compatible APIs reject response_format; the prompt already demands JSON.
         body = {k: v for k, v in body.items() if k != "response_format"}
-        r = requests.post(url, headers={"Authorization": "Bearer " + api_key}, timeout=(10, 180), json=body)
+        r = bounded_analysis_post(url, headers={"Authorization": "Bearer " + api_key}, timeout=(10, 180), json=body)
     LOG.info("%s analysis HTTP %d", label, r.status_code)
     r.raise_for_status()
     choice = r.json()["choices"][0]
