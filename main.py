@@ -399,7 +399,7 @@ def api_documents(url, context=None):
             if urlsplit(xbrl).hostname == DOC_HOST and urlsplit(xbrl).path.lower().endswith(".xbrl"):
                 context["xbrl_url"] = xbrl
             continue
-        if kind != "htm" and not kind.startswith("pdf"):
+        if kind not in ("htm", "ixbrl") and not kind.startswith("pdf"):
             continue
         doc = "https://" + DOC_HOST + "/" + str(item.get("url") or "").lstrip("/")
         if not document_url(doc):
