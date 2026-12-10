@@ -1164,7 +1164,7 @@ def validate_analysis(a, previous):
         raise ValueError("oversized result")
 
 
-DEAL = re.compile(r"מיזוג|רכיש|עסקה|עסקת|הסכם|חוזה|התקשרות|מכירת|הזמנה|זכי(?:ה|יה) במכרז|merger|acquisition|contract|agreement", re.I)
+DEAL = re.compile(r"מיזוג|רכיש|עסקה|עסקת|הסכם|חוז(?:ה|ים)|התקשרות|מכירת|הזמנה|זכי(?:ה|יה) במכרז|merger|acquisition|contract|agreement", re.I)
 FINANCIAL = re.compile(r"דוח(?:ות)?\s*(?:כספי|רבעו|תקופת|שנתי)|תוצאות(?:יה)?\s+ה?כספיות|financial\s+(?:results|statements)|earnings|quarterly\s+results", re.I)
 
 
@@ -1578,6 +1578,10 @@ def process(state, model, key, documents_only=False):
             else:
                 a, docs, issuer = evaluate(state, rid, url, model, key, documents_only=True) if documents_only else evaluate(state, rid, url, model, key, priority=priority((rid, subject)))
                 stage = "analysis"
+                if a["decision"] in ("not_material", "unknown", "duplicate"):
+                    LOG.info("Report %s analysis_review=%s", rid, json.dumps(
+                        {k: a.get(k, "") for k in ("decision", "provider", "summary", "importance", "missing", "duplicate_of")},
+                        ensure_ascii=False))
                 if a["decision"] == "unknown":
                     LOG.warning("Report %s analysis_unresolved decision=unknown provider=%s; not a non-material classification", rid, a.get("provider", "unknown"))
                     raise AnalysisUnresolved("model could not verify content")
