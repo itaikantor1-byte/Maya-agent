@@ -541,10 +541,11 @@ SYSTEM = '''בקרת יחידות וחשבון: שער באגורות אינו �
 אסיפה עשויה לכלול עסקאות בעלי עניין, תמלוגים או דילול מהותיים; קרא את הנספחים לפני החלטה.
 מועדי דוחות, מספרי נייר ועדכוני החזקה שגרתיים בדרך כלל אינם מהותיים.
 אם המקור חלקי או לא קריא החזר unknown, לעולם לא not_material בשל חוסר מידע.
-השווה להתראות הקודמות: תרגום/אותו אירוע ללא מידע מהותי נוסף הוא duplicate.
+בכל חברות האנרגיה והתשתיות, סגירה פיננסית מחייבת של פרויקט משמעותי, השקעת שותף מס, חיבור לרשת, הפעלה מסחרית (COD), PPA, היתר הקמה משמעותי ושינוי מהותי בעלות, תשואה, מימון או לוח זמנים הם material גם אם נכללו בתחזית. בחן גודל יחסי לצבר ולהספק המחובר, EBITDA, חלק החברה, ריבית, תנאים מתלים ומועד הפעלה; חשב אחוזים רק ממכנים מאומתים. התקדמות לשלב חדש אינה כפילות.
+השווה להתראות הקודמות שנמסרו בפועל: תרגום/אותו אירוע ללא מידע מהותי נוסף הוא duplicate רק אם ההתראה המקורית נמסרה.
 תיקון עם שינוי כלכלי מהותי מצדיק material. השתמש ב-duplicate_of רק במזהה קודם שקיבלת.
 בניתוח ביטוח, אמת בהערות לטבלת CSM אם הסכום הכולל כולל רכיבים שהחברה מציינת שאינם CSM לפי התקן (למשל אומדן ערך גלום של פוליסות השקעה). אל תכנה סכום מורחב כזה CSM חשבונאי; הצג את הגדרת החברה ואת הרכיב הנוסף בנפרד, ורק אם ניתן לבצע התאמה מהטבלה ציין גם CSM לפי התקן.
-תרגום נוחות בלבד של דוח שכבר פורסם אינו אירוע מהותי חדש. אמת זאת בגוף טופס הדיווח ובנספחים, ולא לפי המילה תרגום בכותרת בלבד. אם אין מידע כלכלי מהותי חדש ויש מזהה קודם בהקשר שסופק, החזר duplicate עם אותו מזהה. אם המקור מאשר שזה תרגום בלבד אך מזהה הדוח המקורי אינו בהקשר שסופק, החזר not_material עם duplicate_of ריק ונימוק שזה תרגום של מידע שפורסם; אין להמציא מזהה, ואין להפוך את התרגום ל-material רק כי חסר מזהה מוכר. אם התרגום כולל תיקון או אירוע עצמאי חדש, בחן את התוספת לגופה וציין במפורש מה חדש. אם אי אפשר לאמת אם יש תוספת מהותית, החזר unknown והסבר את החסר. לדוגמה: תרגום דוח כספי רבעוני שפונה לדוח עברי קודם אינו מצדיק התראה חדשה רק משום שהנתונים עצמם חשובים.
+תרגום נוחות בלבד של דוח שכבר פורסם אינו אירוע מהותי חדש. אמת זאת בגוף טופס הדיווח ובנספחים, ולא לפי המילה תרגום בכותרת בלבד. אם אין מידע כלכלי מהותי חדש ויש מזהה קודם בהקשר שסופק, החזר duplicate עם אותו מזהה. אם המקור מאשר שזה תרגום בלבד אך מזהה הדוח המקורי אינו בהקשר שסופק, החזר not_material עם duplicate_of ריק ונימוק שזה תרגום של מידע שפורסם; אין להמציא מזהה. חריג מחייב: אם מדובר באבן דרך מהותית באנרגיה או תשתיות ולא קיימת בהקשר התראה קודמת שנמסרה בפועל, נתח את האירוע עצמו והחזר material אם אומת, גם אם זה תרגום בלבד. אם התרגום כולל תיקון או אירוע עצמאי חדש, בחן את התוספת לגופה וציין במפורש מה חדש. אם אי אפשר לאמת אם יש תוספת מהותית, החזר unknown והסבר את החסר. לדוגמה: תרגום דוח כספי רבעוני שפונה לדוח עברי קודם אינו מצדיק התראה חדשה רק משום שהנתונים עצמם חשובים.
 החזר JSON בלבד: decision (material/not_material/unknown/duplicate), duplicate_of (מזהה או מחרוזת ריקה),
 company, title, reported_at, summary (תקציר נאמן, לא ציטוט), importance (2–4 משפטים קצרים: מה השתנה, גודלו ביחס לחברה, איך הוא משפיע והתנאי העיקרי),
 impact (חיובי/שלילי/מעורב/לא ניתן לקבוע), confidence (גבוהה/בינונית/נמוכה), missing.
@@ -1164,6 +1165,8 @@ def validate_analysis(a, previous):
         raise ValueError("oversized result")
 
 
+ENERGY_MILESTONE = re.compile(r"סגירה פיננסית|מימון פרויקט|שותף מס|חיבור.{0,20}לרשת|הפעלה מסחרית|הסכם מכירת חשמל|financial clos|project financing|tax equity|grid connect|commercial operation|\bPPA\b", re.I)
+
 DEAL = re.compile(r"מיזוג|רכיש|עסקה|עסקת|הסכם|חוז(?:ה|ים)|התקשרות|מכירת|הזמנה|זכי(?:ה|יה) במכרז|merger|acquisition|contract|agreement", re.I)
 FINANCIAL = re.compile(r"דוח(?:ות)?\s*(?:כספי|רבעו|תקופת|שנתי)|תוצאות(?:יה)?\s+ה?כספיות|financial\s+(?:results|statements)|earnings|quarterly\s+results", re.I)
 
@@ -1175,7 +1178,7 @@ def event_kind(title):
         return "insurer"
     if FINANCIAL.search(title):
         return "financial"
-    if DEAL.search(title):
+    if DEAL.search(title) or ENERGY_MILESTONE.search(title):
         return "deal"
     return "other"
 
@@ -1403,6 +1406,10 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
         sent = state.db.execute("SELECT analysis FROM sent WHERE id=?", (related_id,)).fetchone()
         if sent:
             previous = {related_id: sent[0], **previous}
+    # Only confirmed Telegram delivery qualifies as a previous alert.
+    if not historical:
+        previous = {i: v for i, v in previous.items() if state.db.execute(
+            "SELECT 1 FROM outbox WHERE id=? AND status='sent'", (i,)).fetchone()}
     subject = state.db.execute("SELECT subject FROM jobs WHERE id=?", (rid,)).fetchone()
     category, rule = rules.classify(subject[0] if subject else "")
     if category == "holdings" and not historical:
@@ -1522,6 +1529,14 @@ def early_alert(state, rid, url):
     context = json.loads(cached[0]).get("context", {})
     xbrl = context.get("xbrl")
     if not xbrl or not xbrl.get("facts"):
+        title = context.get("title", "")
+        if not ENERGY_MILESTONE.search(title):
+            return never
+        remaining = received[0] + EARLY_ALERT_AFTER - time.time()
+        if remaining > 0:
+            return max(5, remaining)
+        with state.db:
+            queue_alert(state, "early:" + rid, "⚠️ דיווח אנרגיה/תשתיות לבדיקה — מהותיות טרם אומתה; ניתוח מלא בהמשך\n" + title + "\n" + url)
         return never
     remaining = received[0] + EARLY_ALERT_AFTER - time.time()
     if remaining > 0:
