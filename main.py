@@ -741,6 +741,9 @@ def bounded_analysis_post(url, *, headers, timeout, json):
     import json as codec
     worker = '''import json, sys, requests
 request = json.load(sys.stdin)
+# JSON turns the requests connect/read timeout tuple into a list.
+if isinstance(request.get("timeout"), list):
+    request["timeout"] = tuple(request["timeout"])
 try:
     response = requests.post(**request)
     print(json.dumps({"status": response.status_code,
