@@ -1122,6 +1122,11 @@ def hebrew_analysis(a):
             continue
         if re.search(r"[א-ת][\u3400-\u9fff]|[\u3400-\u9fff][א-ת]", value):
             return False
+        # A mostly Hebrew field can still contain an untranslated English sentence.
+        # Keep proper names and financial acronyms; reject runs with >=3 lowercase words.
+        for run in re.findall(r"[A-Za-z]+(?:[\s,;:'’\-]+[A-Za-z]+){2,}", value):
+            if len(re.findall(r"\b[a-z]{2,}\b", run)) >= 3:
+                return False
         hebrew = len(re.findall(r"[א-ת]", value))
         latin = len(re.findall(r"[A-Za-z]", value))
         if not hebrew or (key != "title" and hebrew < latin):
