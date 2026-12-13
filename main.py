@@ -26,6 +26,7 @@ from bs4 import BeautifulSoup
 
 import extract
 import rules
+import economics
 
 LOG = logging.getLogger("maya")
 STOP = threading.Event()
@@ -415,6 +416,7 @@ def api_documents(url, context=None):
             context["issuer"] = str(companies[0]["companyId"])
             context["issuer_name"] = str(companies[0].get("name") or "").strip()
         context["title"] = title
+        context["published"] = str(data.get("publishDate") or "")
     return urls
 
 
@@ -491,6 +493,8 @@ def collect_documents(url, context=None):
         if total > 18 * 1024 * 1024:
             raise Retryable("combined document limit")
         parts.extend([{"text": "מקור: " + doc}, part])
+    if context is not None:
+        context["economic_evidence"] = economics.excerpts(parts, extract.pdf_pages)
     compact, note = extract.compact_parts(parts, int(os.getenv("ANALYSIS_MAX_CHARS", "60000")))
     LOG.info("Report %s compacted chars_before=%d chars_after=%d", report_id(url), total,
              len(json.dumps(compact)))
@@ -595,7 +599,7 @@ SECTOR_PLAYBOOK = '''
 - אשראי חוץ-בנקאי: היקף תיק האשראי, מרווח, הפרשות וחובות בעייתיים, מינוף ומקורות מימון.
 - תיירות ומלונאות: תפוסה, מחיר ממוצע לחדר (ADR), RevPAR.
 לכל סקטור אחר בחר את 4–6 המדדים המקובלים בו. בשדה importance הצג את מדדי הסקטור המרכזיים ואת השינוי בהם, ובשדה missing ציין אילו מדדי מפתח של הסקטור לא נמצאו במסמכים. אל תמציא מדד שאינו מופיע במקור.'''
-SYSTEM = SYSTEM.replace("סכום שדות הטקסט עד 2700 תווים", "סכום שדות הטקסט עד 3300 תווים") + SECTOR_PLAYBOOK
+SYSTEM = SYSTEM.replace("סכום שדות הטקסט עד 2700 תווים", "סכום שדות הטקסט עד 3300 תווים") + SECTOR_PLAYBOOK + economics.POLICY
 FIELDS = ["decision", "duplicate_of", "company", "title", "reported_at", "summary", "importance", "impact", "confidence", "missing", "sector"]
 
 
@@ -645,6 +649,7 @@ def analyze(parts, previous, model, key, *, backup_available=None):
              model, len(parts), len(json.dumps(parts).encode()), read_timeout)
     started = time.monotonic()
     schema = {"type": "object", "properties": {k: {"type": "string"} for k in FIELDS}, "required": FIELDS}
+    schema["properties"]["economic_assessment"] = {"type": "string"}
     fact_fields = ("metric", "value", "period", "scope", "source", "page")
     schema["properties"]["facts"] = {"type": "array", "items": {"type": "object",
         "properties": {k: {"type": "string"} for k in fact_fields}, "required": list(fact_fields)}}
@@ -719,8 +724,11 @@ def checked_result(a, parts, previous):
     fact_fields = ("metric", "value", "period", "scope", "source", "page")
     sources = {p["text"].removeprefix("מקור: ") for p in parts if p.get("text", "").startswith("מקור: ")}
     facts = a.pop("facts", [])
+    assessment = a.pop("economic_assessment", "")
     validate_analysis(a, previous)
     check_adjustment_numbers(a, parts)
+    if economics.assessment_valid(assessment):
+        a["economic_assessment"] = assessment
     a["facts"] = [f for f in facts if isinstance(f, dict)
                   and all(isinstance(f.get(k), str) and len(f[k]) <= 350 for k in fact_fields)
                   and all(f[k].strip() for k in fact_fields if k != "page")
@@ -1093,6 +1101,7 @@ def excluded_notice(title):
     officer = re.search(r'נושאי\s+משרה|נושא\s+משרה|נושאת\s+משרה|מנכ["״]ל|סמנכ["״]ל|דירקטור|office\s*holders?|officers?|directors?|\bCEO\b|\bCFO\b', title, re.I)
     independent_event = re.search(r'דוח(?:ות)?\s*(?:רבעו|כספי)|תוצאות\s+כספיות|מיזוג|שינוי שליטה|עסקה|רכיש|מכירת|הסכם|earnings|financial results|merger|acquisition|transaction', title, re.I)
     mixed_ownership = re.search(r'בעלי?\s+עניין|בעלת\s+עניין|interested part|shareholders?', title, re.I)
+    independent_event = independent_event or bool(economics.topics(title))
     if officer and not independent_event and not mixed_ownership and not insurance_transition(title):
         return True
     bond = bool(re.search(r'אג["\x27׳]{0,2}ח|א[י]?גרות חוב|\bbonds?\b|\bdebentures?\b', title, re.I))
@@ -1403,6 +1412,7 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
                 json.dumps({'docs': docs, 'parts': parts, 'context': context, 'compacted': True}, ensure_ascii=False)))
             state.db.execute("DELETE FROM document_cache WHERE rowid NOT IN (SELECT rowid FROM document_cache ORDER BY rowid DESC LIMIT 30)")
     issuer = context.get("issuer", "")
+    economics.remember(state.db, issuer, rid, context.get("published", ""), context.get("economic_evidence", []))
     previous, facts = company_context(state, issuer, rid) if issuer else ({}, [])
     # Include alerts generated before issuer IDs were recorded.
     legacy = state.db.execute("SELECT s.id,s.analysis FROM sent s LEFT JOIN company_reports c ON c.id=s.id "
@@ -1431,6 +1441,17 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
             return exact, docs, issuer
     if documents_only:
         raise NeedsModel()
+    parts = list(parts)
+    economic_parts, economic_sources = economics.context(state.db, issuer, rid, context.get("title", ""),
+        parts, context.get("economic_evidence", []), context.get("published", ""))
+    parts.extend(economic_parts)
+    review_key = "economic_review:" + rid
+    reviewed = state.get(review_key)
+    if reviewed:
+        parts.append({"text": "בדיקה נוספת לפני פסילה: הנימוק הקודם הסתמך על אי ודאות או שלב ביצוע. "
+            "בדוק את המקור מחדש והוסף economic_assessment קצר עם שינוי, מנגנון, היקף ותנאים. "
+            "אפשר לדחות אירוע שגרתי עם ראיות; אין להפוך אותו למהותי אוטומטית. "
+            "אם חסרה ראיה קריטית החזר unknown. הנימוק הקודם כנתון לבדיקה בלבד: " + reviewed[:1000]})
     if facts:
         parts.insert(0, {"text": "רקע היסטורי בלבד – נתוני החברה מדיווחים קודמים: " + json.dumps(facts, ensure_ascii=False)})
     official_title = context.get("title", "")
@@ -1452,6 +1473,16 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
         raise
     except Exception as exc:
         raise AnalysisFailure("analysis request failed") from exc
+    if economics.needs_review(a, parts) and not reviewed:
+        state.set(review_key, a.get("importance", "")[:1000] or "review")
+        LOG.info("Report %s economic_review requested", rid)
+        raise WorkDeferred(2)
+    if reviewed and a["decision"] == "not_material" and not economics.assessment_valid(a.get("economic_assessment")):
+        a["decision"] = "unknown"
+        a["missing"] = "לא הושלמה בקרת שינוי, מנגנון, היקף ותנאים לאחר דחייה בשל אי ודאות."
+    if economic_parts:
+        LOG.info("Report %s economic_context sources=%d review=%s assessment=%s", rid,
+                 len(economic_sources), bool(reviewed), a.get("economic_assessment", ""))
     xbrl = context.get("xbrl")
     if xbrl:
         known = {(f["metric"], f["period"]) for f in a.get("facts", [])}
@@ -1461,7 +1492,7 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
         a["importance"] = "השינוי במעמד בעל העניין של קבוצת הביטוח עונה על כלל המעקב האישי שלך. " + a["importance"]
     if a["decision"] == "material":
         cited = [f["source"] for f in facts if f["source"] in a["importance"]]
-        docs = list(dict.fromkeys(docs + cited))
+        docs = list(dict.fromkeys(docs + cited + economic_sources))
     if context.get("title") and re.search(r"[א-ת]", context["title"]):
         a["title"] = context["title"]
     if issuer_name:
@@ -1974,6 +2005,7 @@ def main():
                                 name=loop[0]) for loop in loops]
     for worker in workers:
         worker.start()
+    LOG.info("Economic context %s active", economics.VERSION)
     LOG.info("Maya monitor started with independent mail, analysis and delivery loops")
     for worker in workers:
         worker.join()
