@@ -1,0 +1,114 @@
+"""Bounded source context and review of conditional economic events. No external writes."""
+import json
+import re
+from datetime import date
+from urllib.parse import urlsplit
+
+VERSION = "economic-context-v1"
+TOPICS = {
+    "tax": re.compile(r"הפסדים.{0,25}(?:מס|מועברים)|נכס.{0,8}מס|הטבת מס|חיסכון.{0,12}מס|החלטת מיסוי|tax loss|deferred tax", re.I),
+    "structure": re.compile(r"הפרדה\s+ה?מבנית|מיזוג|פיצול|שינוי שליטה|merger|structural separation", re.I),
+    "funding": re.compile(r"תמורת\s+ההנפקה|הרחבת\s+סדר|גיוס.{0,20}(?:חוב|אג)|הנפקת.{0,20}(?:חוב|אג)|use of proceeds", re.I),
+    "regulation": re.compile(r"רגולטור|שימוע|המלצות.{0,20}ועדה|אישור.{0,20}ממונה|regulatory approval", re.I),
+}
+PURPOSE = re.compile(r"(?:ייעוד|יעוד)\s+|התמורה.{0,80}תשמש|מחזור.{0,35}חוב|use of proceeds", re.I|re.S)
+UNCERTAIN = re.compile(r"אין ודאות|ללא החלטה סופית|טרם.{0,35}(?:אושר|הושל|תוצאות|ביצוע)|בטרם|אין אישור|אין.{0,30}מיידי|היעדר.{0,40}מיידי|שלב מקדים")
+MARKER = "בקרת מהותיות כלכלית מותנית"
+POLICY = '''
+בקרת מהותיות כלכלית מותנית: אי ודאות, היעדר אישור סופי או היעדר השפעה מיידית אינם לבדם סיבה לסיווג not_material. בדוק מה חדש, מנגנון השפעה על רווח/תזרים/מימון/אסטרטגיה, היקף ותקופה, ותנאים למימוש. הפרד הסתברות מימוש מגודל ההשפעה המותנית. אל תהפוך כל שימוע או הארכה טכנית למהותיים אוטומטית; השווה למידע הקודם שסופק.
+באג"ח אין כלל המחייב להמתין לתוצאות הגיוס: הצעת מדף קונקרטית עם סכום, תנאים והתחייבויות מוקדמות מחייבת בחינת מהותיות כלכלית. הבחן בינה לבין בחינת אפשרות וטיוטה ללא תנאים. השווה לסדרת החוב הקיימת ולנתוני החברה הזמינים, בלי להציג סדרה יחידה כסך חובות החברה. קרא סעיף תמורת ההנפקה וייעודה; מחזור חוב אינו בהכרח גידול בחוב נטו או ברוטו. סכום גדול או יחס לסדרה לבדם אינם סף אוניברסלי. אין לפסול רק בגלל מכנה חסר; אם חסרה ראיה קריטית החזר unknown.
+במיזוג/שינוי מבני בדוק גם השלכות מס עקיפות: הפרד הפסדים לצורכי מס, פוטנציאל קיזוז, נכס מס נדחה שהוכר וחיסכון מזומן. חישוב מס מותנה מותר רק כשבסיס ההפסד, שיעור המס, מגבלות קיזוז ותקופה מפורשים במקורות שסופקו. אל תניח שכל הפסד ניתן להעברה או לניצול. הבחן סך פוטנציאל מחיסכון שנתי, הוסף מגבלת רווח חייב ואישורים ותייג אומדן כתלוי תנאים. אל תשתמש בשיעור מס מהזיכרון.
+קטעי רקע ממסמכים קודמים הם עובדות היסטוריות בלבד, לא ראיה שהמהלך הושלם. העדף מקור עדכני סותר. לכל נתון מספרי ציין תקופה, יחידה, מקור ועמוד. אם אין מקור תומך, ציין חסר.
+בחר רק מדדים רלוונטיים לאירוע ולפעילות החברה; אין למלא missing ברשימת כל מדדי הסקטור. לאחר בדיקה כלכלית מותנית ניתן להוסיף שדה economic_assessment כמחרוזת עד 600 תווים עם ארבעה פריטים: שינוי: ...; מנגנון: ...; היקף: ...; תנאים: ... . זהו סיכום ציבורי של עובדות ומסקנה עם אסמכתאות קצרות, לא תיאור תהליך חשיבה.
+'''
+
+def topics(text):
+    return {k for k, pattern in TOPICS.items() if pattern.search(text or "")}
+
+def official(url):
+    try:
+        u = urlsplit(url)
+        return (u.scheme == "https" and u.hostname == "mayafiles.tase.co.il"
+                and not u.username and not u.password and u.port in (None,443)
+                and not u.query and u.path.lower().endswith((".pdf", ".htm", ".html")))
+    except (ValueError, TypeError):
+        return False
+
+def excerpts(parts, pdf_pages):
+    """Keep verbatim windows from original pages before lossy compaction, with sources."""
+    records, source = [], ""
+    for part in parts:
+        text = part.get("text", "")
+        if text.startswith("מקור: "):
+            source = text[6:].strip()
+            continue
+        if not official(source):
+            continue
+        pages = [text] if text else pdf_pages(part)
+        for page, raw in enumerate(pages or [], 1):
+            # Preserve original text and number order.
+            for body in (raw,):
+                matches = [(m.start(), key) for key, pattern in TOPICS.items() for m in pattern.finditer(body)]
+                matches += [(m.start(), "purpose") for m in PURPOSE.finditer(body)]
+                for pos, key in sorted(matches, key=lambda m: (m[1] != "purpose", m[1] != "tax", m[0]))[:2]:
+                    record = {"source":source,"page":str(page),"topic":key,
+                              "text":body[max(0,pos-220):pos+1300]}
+                    if record not in records:
+                        records.append(record)
+    records.sort(key=lambda r:(r["topic"] != "purpose",r["topic"] != "tax"))
+    return records[:8]
+
+def remember(db, issuer, rid, published, records):
+    if not issuer or not records or not published:
+        return
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS economic_sources (issuer TEXT,rid INTEGER,published TEXT,records TEXT,PRIMARY KEY(issuer,rid))")
+        db.execute("INSERT OR REPLACE INTO economic_sources VALUES (?,?,?,?)",(issuer,int(rid),published,json.dumps(records,ensure_ascii=False)))
+        db.execute("DELETE FROM economic_sources WHERE issuer=? AND rid NOT IN (SELECT rid FROM economic_sources WHERE issuer=? ORDER BY rid DESC LIMIT 24)",(issuer,issuer))
+
+def context(db, issuer, rid, title, parts, current, published):
+    combined = title + " " + " ".join(p.get("text", "") for p in parts)
+    wanted = topics(combined) | {r["topic"] for r in current}
+    additions, sources = [], []
+    # Relevant original-page evidence is restored even if the page missed compaction.
+    records = list(current)
+    try:
+        now = date.fromisoformat(published[:10])
+        rows = db.execute("SELECT rid,published,records FROM economic_sources WHERE issuer=? AND rid<? ORDER BY rid DESC LIMIT 24",(issuer,int(rid))).fetchall()
+    except (ValueError, TypeError):
+        rows = []
+    except Exception as exc:
+        # A fresh database has no context table until the first source is recorded.
+        if "no such table" not in str(exc):
+            raise
+        rows = []
+    historical = 0
+    for old_id, old_date, payload in rows:
+        try:
+            age = (now-date.fromisoformat(old_date[:10])).days
+        except ValueError:
+            continue
+        if not 0 <= age <= 550:
+            continue
+        for record in json.loads(payload):
+            if historical >= 4:
+                break
+            if record["topic"] in wanted and official(record["source"]):
+                records.append({**record,"historical":f"רקע היסטורי בלבד: דיווח {old_id}, תאריך {old_date}"})
+                historical += 1
+    for record in records:
+        if not official(record["source"]):
+            continue
+        sources.append(record["source"])
+        additions += [{"text":"מקור: "+record["source"]}, {"text":record.get("historical","קטע מהמקור הנוכחי לפני קיצור")+"; עמוד "+record["page"]+"\n"+record["text"]}]
+    if wanted:
+        additions.insert(0,{"text":MARKER+": בחן שינוי חדש, מנגנון, היקף ותנאים לפי המקורות. חסר ראייתי קריטי אינו היעדר מהותיות."})
+    return additions, list(dict.fromkeys(sources))
+
+def needs_review(result, parts):
+    return (result.get("decision") == "not_material"
+            and any(MARKER in p.get("text", "") for p in parts)
+            and bool(UNCERTAIN.search(result.get("importance", "")+" "+result.get("missing", ""))))
+
+def assessment_valid(value):
+    return isinstance(value,str) and len(value)<=600 and all(re.search(label+r"\s*[^;\n]{8,}",value) for label in ("שינוי:","מנגנון:","היקף:","תנאים:"))
