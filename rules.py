@@ -7,7 +7,7 @@ import re
 
 # Words that mean a business event may be inside, so a subject is never closed as routine.
 EVENT = re.compile(
-    r"עסק[הא]|מיזוג|רכיש|מכירת|הסכם|התקשרות|חוזה|תחזית|אזהרת רווח|שינוי שליטה|"
+    r"הפרדה\s+ה?מבנית|מיסוי|נכס מס|הטבת מס|רגולטור|שימוע|פיצול|עסק[הא]|מיזוג|רכיש|מכירת|הסכם|התקשרות|חוזה|תחזית|אזהרת רווח|שינוי שליטה|"
     r"דוח(?:ות)?\s*(?:רבעון|תקופתי|שנתי|כספי)|תוצאות(?:יה)?\s+ה?כספיות|הסדר חוב|חדלות|"
     r"הורדת דירוג|העלאת דירוג|שינוי (?:ב)?(?:דירוג|אופק)|הפסקת מסחר|"
     r"merger|acquisition|agreement|contract|guidance|financial results|earnings", re.I)
