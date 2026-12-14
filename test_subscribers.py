@@ -51,6 +51,11 @@ class Subscriptions(unittest.TestCase):
   update={'update_id':100,'message':{'chat':{'id':2,'type':'private'},'from':{'id':2},'text':'/start'}}
   with patch.object(s,'api',return_value={'ok':True,'result':[update]}):s.poll(self.state,'fake','1')
   with patch.object(s,'api',return_value={'ok':True,'result':[]}) as api:s.poll(self.state,'fake','1');self.assertEqual(api.call_args.args[2]['offset'],101)
+ def test_channel_creator_only(self):
+  with patch.object(s,'api',return_value={'ok':True,'result':[{'status':'administrator','user':{'id':8}},{'status':'creator','user':{'id':1}}]}):
+   self.assertEqual(s.resolve_owner('fake','@existing_channel'),'1')
+  with patch.object(s,'api',return_value={'ok':False,'error_code':403}):
+   self.assertIsNone(s.resolve_owner('fake','-100123'))
  def test_remove(self):
   self.approve();self.message(1,'/remove 2');self.assertEqual(self.status(),'rejected')
 
