@@ -27,6 +27,7 @@ from bs4 import BeautifulSoup
 import extract
 import rules
 import economics
+import subscribers
 
 LOG = logging.getLogger("maya")
 STOP = threading.Event()
@@ -1999,12 +2000,15 @@ def main():
              ("holdings", 2, process, (None, None, True)),
              ("analysis", 2, process, (os.environ["GEMINI_MODEL"], os.environ["GEMINI_API_KEY"])),
              ("delivery", 5, deliver, (os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"])),
+             ("subscription_updates", 5, subscribers.poll, (os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"])),
+             ("subscription_delivery", 5, subscribers.deliver, (os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"], MAX_ALERT_AGE)),
              ("health", 1800, log_health, ()),
              ("mail_cleanup", 120, trash_sent_mail, ())]
     workers = [threading.Thread(target=run_loop, args=(os.environ["STATE_DB"], *loop),
                                 name=loop[0]) for loop in loops]
     for worker in workers:
         worker.start()
+    LOG.info("Private subscriptions %s active; owner approval required", subscribers.VERSION)
     LOG.info("Economic context %s active", economics.VERSION)
     LOG.info("Maya monitor started with independent mail, analysis and delivery loops")
     for worker in workers:
