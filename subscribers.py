@@ -98,12 +98,28 @@ def handle(db, update, owner):
         reply('קבלת הדיווחים הופסקה. לחידוש ובקשת אישור מחדש: /start')
 
 
+def resolve_owner(token, destination):
+    destination = str(destination).strip()
+    if re.fullmatch(r'[1-9]\d{0,18}', destination):
+        return destination
+    # Existing destination may be a group/channel: only its creator can approve.
+    result = api(token, 'getChatAdministrators', {'chat_id': destination})
+    creators = [x.get('user', {}) for x in result.get('result', [])
+                if x.get('status') == 'creator' and not x.get('user', {}).get('is_bot')]
+    if result.get('ok') and len(creators) == 1 and creators[0].get('id'):
+        return str(creators[0]['id'])
+    return None
+
+
 def poll(state, token, owner):
     db = state.db
     init(db)
-    if not re.fullmatch(r'[1-9]\d{0,18}', str(owner)):
-        LOG.error('Subscriptions disabled: owner must be a private numeric chat ID')
+    owner = resolve_owner(token, owner)
+    if not owner:
+        LOG.warning('Subscription owner could not be verified; approvals disabled')
         return
+    with db:
+        db.execute("INSERT OR REPLACE INTO subscriber_meta VALUES ('owner',?)", (owner,))
     row = db.execute("SELECT v FROM subscriber_meta WHERE k='offset'").fetchone()
     result = api(token, 'getUpdates', {'offset':int(row[0]) if row else 0, 'limit':100, 'timeout':10, 'allowed_updates':['message']})
     if not result.get('ok'):
@@ -133,6 +149,8 @@ def fanout(db, max_age=21600):
 def deliver(state, token, owner, max_age=21600):
     db = state.db
     init(db)
+    owner_row = db.execute("SELECT v FROM subscriber_meta WHERE k='owner'").fetchone()
+    owner = owner_row[0] if owner_row else str(owner).strip()
     fanout(db,max_age)
     # One bounded request per tick, independent of the owner's delivery worker.
     row = db.execute("SELECT key,chat,text,report,attempts FROM subscriber_messages WHERE status='pending' AND due<=? ORDER BY rowid LIMIT 1", (time.time(),)).fetchone()
