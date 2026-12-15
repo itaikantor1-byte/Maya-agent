@@ -272,6 +272,30 @@ def scan(state):
                 state.db.execute("INSERT OR REPLACE INTO meta VALUES ('cursor',?)", (str(uid),))
 
 
+
+def document_failure_reason(exc):
+    """Fixed diagnostic codes only; never expose exception URLs or response bodies."""
+    if isinstance(exc, requests.Timeout):
+        return "transport_timeout"
+    if isinstance(exc, requests.RequestException):
+        return "transport_error"
+    if not isinstance(exc, Retryable):
+        return "unexpected_error"
+    reason = str(exc)
+    fixed = {
+        "non-official document URL": "non_official_url",
+        "document exceeds byte limit": "byte_limit",
+        "PDF URL did not return a PDF": "invalid_pdf",
+        "unreadable HTML": "unreadable_html",
+        "HTML exceeds context limit": "html_limit",
+        "document redirect limit": "redirect_limit",
+        "combined document limit": "combined_limit",
+        "no original documents": "no_documents",
+    }
+    match = re.fullmatch(r"document HTTP ([1-5][0-9]{2})", reason)
+    return "http_" + match.group(1) if match else fixed.get(reason, "unspecified")
+
+
 def download(url):
     for _ in range(5):
         if not document_url(url):
@@ -489,7 +513,15 @@ def collect_documents(url, context=None):
     parts = []
     total = 0
     for doc in sorted(urls):
-        part = download(doc)
+        try:
+            part = download(doc)
+        except Exception as exc:
+            # Log only a validated official filename, never a URL/query or exception text.
+            name = urlsplit(doc).path.rsplit("/", 1)[-1]
+            safe_name = name if re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) else "redacted"
+            LOG.warning("Report %s document_failed file=%s reason=%s exception=%s",
+                        report_id(url), safe_name, document_failure_reason(exc), type(exc).__name__)
+            raise
         total += len(json.dumps(part))
         if total > 18 * 1024 * 1024:
             raise Retryable("combined document limit")
@@ -1683,7 +1715,8 @@ def process(state, model, key, documents_only=False):
             if isinstance(exc, AnalysisFailure):
                 stage = "analysis"
             # Never log exception strings: HTTP clients may include token-bearing URLs.
-            LOG.warning("Report %s failed at %s (%s), attempt %d", rid, stage, type(exc).__name__, attempts + 1)
+            LOG.warning("Report %s failed at %s (%s), attempt %d reason=%s", rid, stage, type(exc).__name__, attempts + 1,
+                        document_failure_reason(exc) if stage == "documents" else analysis_failure_reason(exc))
             if attempts + 1 < 3:
                 state.retry(rid, delay=60 if isinstance(exc, AnalysisUnresolved) else 900)
             else:
