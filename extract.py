@@ -179,8 +179,17 @@ def compact_parts(parts, budget=60000, scanned_pages=20):
     for i, (_, page, _) in enumerate(blocks):
         if page is None or page <= 4:
             take(i)
+    # Offer proceeds/approvals can be far after boilerplate and contain fewer
+    # generic financial keywords than tax annexes. Preserve these sections first.
+    offer_heading = re.compile(
+        r"^\s*(?:\d+(?:\.\d+)*\.?\s*)?"
+        r"(?:תמורת\s+ההנפקה|ניירות\s+הערך\s+המוצעים|היתרים\s+ואישורים|משקיעים\s+מסווגים)"
+        r"\s*\d*\s*$", re.M)
+    def page_rank(index):
+        text = re.sub(r"[\u200e\u200f\u202a-\u202e]", "", blocks[index][2])
+        return (-bool(offer_heading.search(text)), -len(KEY_TERMS.findall(text)))
     ranked = sorted((i for i, b in enumerate(blocks) if b[1] and b[1] > 4),
-                    key=lambda i: -len(KEY_TERMS.findall(blocks[i][2])))
+                    key=page_rank)
     for i in ranked:
         take(i)
     for i, (_, page, text) in enumerate(blocks):
@@ -205,3 +214,4 @@ def compact_parts(parts, budget=60000, scanned_pages=20):
     if scanned:
         note += f" {len(scanned)} מסמכים סרוקים הוצגו כתמונה ({scanned_pages} עמודים ראשונים לכל היותר)."
     return out, note.strip()
+
