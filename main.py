@@ -1480,8 +1480,14 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
     parts.extend(economic_parts)
     review_key = "economic_review:" + rid
     reviewed = state.get(review_key)
+    financial_review = event_kind(context.get("title", "") or (subject[0] if subject else "")) == "financial"
+    if reviewed and financial_review:
+        parts.append({"text": "בקרת דוח כספי: היעדר עסקה או שינוי בעלות אינו נימוק לפסילה. "
+            "נתח 3–5 מדדים ענפיים רלוונטיים, תקופה, יחידה, השוואה עקבית ומקור/עמוד, "
+            "ומגזרים מהותיים. סכם ראיות ומסקנה ב-economic_assessment עם שינוי, מנגנון, היקף ותנאים. "
+            "אין להמציא נתון חסר ואין לסווג כל דוח כמהותי. אם חסרה ראיה קריטית החזר unknown."})
     if reviewed:
-        parts.append({"text": "בדיקה נוספת לפני פסילה: הנימוק הקודם הסתמך על אי ודאות או שלב ביצוע. "
+        parts.append({"text": "בדיקה נוספת לפני פסילה: הנימוק הקודם לא השלים בחינת מהותיות לפי המקור. "
             "בדוק את המקור מחדש והוסף economic_assessment קצר עם שינוי, מנגנון, היקף ותנאים. "
             "אפשר לדחות אירוע שגרתי עם ראיות; אין להפוך אותו למהותי אוטומטית. "
             "אם חסרה ראיה קריטית החזר unknown. הנימוק הקודם כנתון לבדיקה בלבד: " + reviewed[:1000]})
@@ -1506,13 +1512,16 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
         raise
     except Exception as exc:
         raise AnalysisFailure("analysis request failed") from exc
-    if economics.needs_review(a, parts) and not reviewed:
+    if (economics.needs_review(a, parts) or economics.financial_event_only_rejection(a, financial_review)) and not reviewed:
         state.set(review_key, a.get("importance", "")[:1000] or "review")
         LOG.info("Report %s economic_review requested", rid)
         raise WorkDeferred(2)
+    if reviewed and economics.financial_event_only_rejection(a, financial_review):
+        a["decision"] = "unknown"
+        a["missing"] = "לא הושלמה בחינת התוצאות הכספיות; היעדר עסקה אינו נימוק לסיווג."
     if reviewed and a["decision"] == "not_material" and not economics.assessment_valid(a.get("economic_assessment")):
         a["decision"] = "unknown"
-        a["missing"] = "לא הושלמה בקרת שינוי, מנגנון, היקף ותנאים לאחר דחייה בשל אי ודאות."
+        a["missing"] = "לא הושלמה בקרת שינוי, מנגנון, היקף ותנאים לאחר בדיקה נוספת."
     if economic_parts:
         LOG.info("Report %s economic_context sources=%d review=%s assessment=%s", rid,
                  len(economic_sources), bool(reviewed), a.get("economic_assessment", ""))
