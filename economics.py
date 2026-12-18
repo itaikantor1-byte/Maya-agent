@@ -112,3 +112,13 @@ def needs_review(result, parts):
 
 def assessment_valid(value):
     return isinstance(value,str) and len(value)<=600 and all(re.search(label+r"\s*[^;\n]{8,}",value) for label in ("שינוי:","מנגנון:","היקף:","תנאים:"))
+
+def financial_event_only_rejection(result, financial):
+    """Reject event-only reasoning for financial statements, not their materiality."""
+    if not financial or result.get("decision") != "not_material":
+        return False
+    body = " ".join(result.get(k, "") for k in ("summary", "importance", "economic_assessment"))
+    event_only = re.search(r"(?:אין|אינו|אינה|לא).{0,80}(?:עסקה|שינוי בעלות|שינוי שליטה)", body)
+    financial_evidence = re.search(
+        r"(?:הכנסות|רווח|הפסד|תזרים|מכירות|מרווח|EBITDA|FFO|NOI|הפרשות|הון).{0,45}\d", body, re.I)
+    return bool(event_only and not financial_evidence)
