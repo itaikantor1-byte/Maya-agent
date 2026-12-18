@@ -49,6 +49,22 @@ class EconomicsTests(unittest.TestCase):
         self.assertFalse(economics.needs_review({'decision':'not_material','importance':'אין ודאות'},[]))
         self.assertFalse(economics.needs_review({'decision':'not_material','importance':'עדכון טכני בלבד ללא שינוי'},parts))
 
+
+    def test_electra_uncertainty_wording_requires_review(self):
+        parts = [{"text": economics.MARKER}]
+        for reason in (
+            "ההנפקה לציבור אינה ודאית, היקפה ותנאיה הסופיים טרם נקבעו",
+            "אין מדובר בגיוס חוב שבוצע אלא בשלב מקדמי בהליך אפשרי",
+            "היקף ההנפקה אינו ודאי",
+        ):
+            with self.subTest(reason=reason):
+                self.assertTrue(economics.needs_review(
+                    {"decision": "not_material", "importance": reason}, parts))
+                self.assertFalse(economics.needs_review(
+                    {"decision": "material", "importance": reason}, parts))
+                self.assertFalse(economics.needs_review(
+                    {"decision": "not_material", "importance": reason}, []))
+
     def test_public_assessment(self):
         self.assertTrue(economics.assessment_valid(ASSESSMENT))
         self.assertFalse(economics.assessment_valid('שינוי: אין'))
