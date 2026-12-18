@@ -116,7 +116,7 @@ class CompactTests(unittest.TestCase):
                     heading + "\nסכום 2,353,588,223"]
                 with patch.object(extract, "pdf_pages", return_value=pages):
                     out, note = extract.compact_parts(
-                        [{"text": "מקור: offer.pdf"}, fake_pdf(pages)], budget=1300)
+                        [{"text": "מקור: offer.pdf"}, fake_pdf(pages)], budget=1230)
                 text = "\n".join(p["text"] for p in out)
                 self.assertIn("עמוד 25\n", text)
                 self.assertIn("2,353,588,223", text)
