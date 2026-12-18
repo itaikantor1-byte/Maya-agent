@@ -106,6 +106,24 @@ class CompactTests(unittest.TestCase):
         self.assertLess(len(text), 14000)
         self.assertIn("הוצגו", note)
 
+
+    def test_offer_sections_outrank_repetitive_boilerplate(self):
+        for heading in ("12. תמורת ההנפקה", "היתרים ואישורים",
+                        "משקיעים מסווגים", "ניירות הערך המוצעים",
+                        "\u200f12. תמורת  ההנפקה\u200e"):
+            with self.subTest(heading=heading):
+                pages = ["פתיחה"] * 4 + ["הכנסות מימון " * 100] * 20 + [
+                    heading + "\nסכום 2,353,588,223"]
+                with patch.object(extract, "pdf_pages", return_value=pages):
+                    out, note = extract.compact_parts(
+                        [{"text": "מקור: offer.pdf"}, fake_pdf(pages)], budget=1300)
+                text = "\n".join(p["text"] for p in out)
+                self.assertIn("עמוד 25\n", text)
+                self.assertIn("2,353,588,223", text)
+                self.assertIn("מקור: offer.pdf", text)
+                self.assertLess(len(text), 1500)
+                self.assertTrue(note)
+
     def test_scanned_pdf_goes_as_reduced_pdf(self):
         parts = [{"text": "מקור: c.pdf"}, fake_pdf(["x"])]
         with patch.object(extract, "pdf_pages", return_value=None), \
