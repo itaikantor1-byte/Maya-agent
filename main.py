@@ -943,6 +943,9 @@ def analyze_chat(parts, previous, url, api_key, model, label, max_chars=0, max_t
     r.raise_for_status()
     choice = r.json()["choices"][0]
     if choice.get("finish_reason") != "stop":
+        reason = choice.get("finish_reason")
+        safe_reason = reason if reason in ("length", "content_filter", "tool_calls", "function_call") else "other"
+        LOG.warning("%s incomplete response finish_reason=%s", label, safe_reason)
         raise ValueError("incomplete response")
     content = choice["message"]["content"]
     match = re.search(r"\{.*\}", content, re.S)  # tolerate a fenced or prefixed JSON answer
