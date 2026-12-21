@@ -116,12 +116,40 @@ KEY_TERMS = re.compile(
     r"צבירה נטו|צבירות נטו|נכסים מנוהלים|פיקדונות הציבור|משכנתאות|LCR|כיסוי נזילות|מדיניות דיבידנד|יעד הדירקטוריון", re.I)
 
 
+def restore_split_percentages(text, layout):
+    """Restore a split RTL percentage only with exact layout-mode corroboration.
+
+    pypdf plain mode can emit 2.785424% as %7854242. when the decimal
+    fragments are separate PDF text objects. Never infer a number without
+    the independently positioned layout token, or when both readings occur.
+    """
+    layout_values = set(re.findall(r"(?<![\d.])([0-9]+\.[0-9]+|[0-9]+)\s*%", layout))
+    def replace(match):
+        fraction, whole = match.groups()
+        candidate = whole + "." + fraction
+        ambiguous = fraction + whole
+        if candidate in layout_values and ambiguous not in layout_values:
+            return candidate + "%"
+        return match.group(0)
+    return re.sub(r"(?<![\d.])%([0-9]+)([0-9])\.(?![0-9])", replace, text)
+
+
 def pdf_pages(part):
     """Text of every PDF page, or None when the PDF cannot be read as text (scanned)."""
     from pypdf import PdfReader
     try:
         reader = PdfReader(io.BytesIO(base64.b64decode(part["inlineData"]["data"])))
-        pages = [page.extract_text() or "" for page in reader.pages]
+        pages = []
+        for page in reader.pages:
+            text = page.extract_text() or ""
+            if re.search(r"%[0-9]{2,}\.(?![0-9])", text):
+                try:
+                    layout = page.extract_text(extraction_mode="layout") or ""
+                    text = restore_split_percentages(text, layout)
+                except Exception:
+                    # Preserve original evidence if the corroborating view fails.
+                    pass
+            pages.append(text)
     except Exception:
         return None
     readable = sum(len(re.sub(r"\s", "", p)) >= 40 for p in pages)
