@@ -35,6 +35,7 @@ SENDER = "maya@mailtase.co.il"
 REPORT = re.compile(r"^/(?:he/)?reports/(?:details/)?(\d+)/?$")
 DOC_HOST = "mayafiles.tase.co.il"
 MAX_BYTES = 12 * 1024 * 1024
+MAX_IXBRL_BYTES = 24 * 1024 * 1024
 
 
 NEW_REPORTS_FROM = 1795599585  # 2026-11-25 09:39:45 UTC: user authorized new-only reset.
@@ -306,19 +307,28 @@ def download(url):
                 continue
             if r.status_code != 200:
                 raise Retryable("document HTTP " + str(r.status_code))
+            # Official iXBRL filings can contain megabytes of embedded images.
+            # Keep a bounded wire limit and the original parsed-document limit.
+            is_ixbrl = urlsplit(url).path.lower().startswith("/ixbrl/")
+            byte_limit = MAX_IXBRL_BYTES if is_ixbrl else MAX_BYTES
             chunks, size = [], 0
             for chunk in r.iter_content(65536):
                 size += len(chunk)
-                if size > MAX_BYTES:
+                if size > byte_limit:
                     raise Retryable("document exceeds byte limit")
                 chunks.append(chunk)
             data = b"".join(chunks)
+            del chunks
+            if is_ixbrl:
+                data = re.sub(rb'''(?i)\b(?:src|href)\s*=\s*(["'])data:image/[^"']*\1''', b'src=""', data)
+                if len(data) > MAX_BYTES:
+                    raise Retryable("document exceeds byte limit")
             if data.startswith(b"%PDF-"):
                 return {"inlineData": {"mimeType": "application/pdf", "data": base64.b64encode(data).decode()}}
             if urlsplit(url).path.lower().endswith(".pdf"):
                 raise Retryable("PDF URL did not return a PDF")
             soup = BeautifulSoup(data, "html.parser")
-            for tag in soup(["script", "style", "nav"]):
+            for tag in soup(["script", "style", "nav", "ix:header"]):
                 tag.decompose()
             for field in soup.select('input[value]:not([type]), input[type="text"][value]'):
                 field.replace_with(field["value"])
@@ -2063,6 +2073,7 @@ def main():
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     main()
+
 
 
 
