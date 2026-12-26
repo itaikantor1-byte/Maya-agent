@@ -1888,15 +1888,34 @@ def trash_sent_mail(state):
             LOG.info("Maya mail cleanup result=%s", result)
 
 
+def imap_reason(exc):
+    """Gmail's own IMAP response text (e.g. [AUTHENTICATIONFAILED], [ALERT], bandwidth limits).
+
+    imaplib errors carry the server's reply, never the password; still keep only safe characters."""
+    text = exc.args[0] if exc.args else ""
+    if isinstance(text, bytes):
+        text = text.decode(errors="replace")
+    return re.sub(r"[^\w\s\[\]().,:;'/-]", "", str(text))[:200]
+
+
 def run_loop(path, name, interval, action, args):
     state = State(path)
+    failures = 0
     try:
         while not STOP.is_set():
             try:
                 action(state, *args)
+                if failures:
+                    LOG.info("%s cycle recovered after %d failures", name, failures)
+                failures = 0
             except Exception as exc:
-                LOG.warning("%s cycle failed (%s)", name, type(exc).__name__)
-            STOP.wait(interval)
+                failures += 1
+                detail = (" reason=" + imap_reason(exc)) if isinstance(exc, imaplib.IMAP4.error) else ""
+                LOG.warning("%s cycle failed (%s)%s", name, type(exc).__name__, detail)
+            # Repeated mailbox errors: back off (up to 10 minutes) instead of logging in every 30 seconds,
+            # which can keep Gmail refusing the account.
+            wait = min(interval * 2 ** (failures - 1), 600) if failures > 1 and name in ("mail", "mail_cleanup") else interval
+            STOP.wait(wait)
     finally:
         state.db.close()
 
