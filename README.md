@@ -25,6 +25,17 @@ First start establishes a boundary at the latest Maya email and watches subseque
 
 Start: `python main.py`. No startup Telegram message and no Telegram command polling are implemented. The bot pushes analyzed reports automatically. `/check` is not implemented in this version.
 
+## Company cards
+
+Every company has a card (`cards.py`) with its latest official figures: revenue, profit, cash flow (last 12 months), balance sheet, market value and traded bonds. The data comes from Maya's public company endpoints and exchange rates from the Bank of Israel, so it is free and uses no AI. Cards refresh about once a day, one company every 45 seconds, and again when the company publishes a periodic report.
+
+- The card is given to the model as background for judging size.
+- The model points at the new amounts in the filing (`impacts`). The code checks that the amount, its scale and its currency are written in the document, then computes the percentage of the matching line (for example a one-time gain against 12 months of net profit). Anything that cannot be verified is dropped, and the alert goes out without it.
+- Strength: under 1% negligible, 1–5% low, 5–10% medium, 10–25% high, above 25% very high.
+- A verified effect of 10% or more that the model called not material gets one more analysis with the numbers.
+- Measured events are kept. Once a later report is out, the card shows how the same line has moved since, and the model sees it next time. The change includes other causes too.
+- The owner can send `/card <company>` to see a card.
+
 ## Mailbox outage notice
 
 When Gmail has not been read successfully for `MAIL_OUTAGE_MINUTES` (default 20), the owner gets one Telegram message with the reason, a reminder every 24 hours while it lasts, and a message when the connection is back, including how many reports became too old to send. Subscribers do not get these. It cannot report the whole worker being down; Render's own failure notification covers that.

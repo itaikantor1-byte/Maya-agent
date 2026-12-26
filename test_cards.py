@@ -1,0 +1,310 @@
+import json
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+import cards
+import main
+import subscribers
+
+
+def field(code, name, current, prior, annual):
+    return {"fieldCode": code, "fieldName": name, "valueCurrPeriod": current, "valuePrevPeriod": prior, "valuePrevYear": annual}
+
+
+def financials(fields, now="ספטמבר 2026", before="ספטמבר 2025", year="שנתי 2025", currency='אלפי ש"ח'):
+    return {"headline": {"currPeriodHeadLine": now, "prevPeriodHeadLine": before, "prevYearHeadLine": year,
+                         "currencyName": currency}, "financials": fields}
+
+
+FOOD = financials([
+    field("800", "סך מאזן", "9399000.00", "8886000.00", "8816000.00"),
+    field("910", 'סה"כ הון', "3866000.00", "3573000.00", "3623000.00"),
+    field("600", 'סה"כ הכנסות', "5722000.00", "5816000.00", "7823000.00"),
+    field("635", "רווח תפעולי", "1026000.00", "617000.00", "837000.00"),
+    field("690", "רווח נקי", "754000.00", "352000.00", "497000.00"),
+    field("691", "רווח נקי מיוחס לבעלי מניות", "671000.00", "277000.00", "404000.00"),
+    field("1430", "מזומנים נטו מפעילות שוטפת", "639000.00", "92000.00", "461000.00")])
+DETAILS = {"name": "שטראוס גרופ", "branch": "תעשיה", "subBranch": "מזון", "marketValue": 13181931,
+           "secrities": [{"securityType": "מניה רגילה", "marketCap": 13181.9},
+                         {"securityType": 'אג"ח קונצרני', "marketCap": 120.2},
+                         {"securityType": 'אג"ח קונצרני', "marketCap": 879.8}]}
+FX = {"ILS": 1.0, "USD": 3.309, "EUR": 3.5368, "date": "2026-12-24"}
+
+
+def impact(**changes):
+    return {"what": "רווח הון צפוי", "metric": "net_profit", "amount": "630", "amount_high": "650", "scale": "million",
+            "currency": "ILS", "direction": "positive", "timing": "one_time", "years": "", "share": "",
+            "status": "forecast", **changes}
+
+
+class CardTests(unittest.TestCase):
+    def setUp(self):
+        self.card = cards.build(FOOD, DETAILS)
+
+    def one(self, text, **changes):
+        items = cards.quantify(self.card, [impact(**changes)], text, [], FX)
+        return items[0] if items else None
+
+    def test_last_twelve_months_and_balance(self):
+        m = self.card["metrics"]
+        self.assertEqual(m["revenue"]["annual"], (7823000 + 5722000 - 5816000) * 1000)
+        self.assertEqual(m["net"]["annual"], 798_000_000)
+        self.assertEqual(m["equity"]["current"], 3_866_000_000)
+        self.assertEqual((self.card["period"], self.card["market_cap"], self.card["bonds"]), ("2026-09", 13_181_931_000, 1e9))
+
+    def test_full_year_report_is_not_added_to_itself(self):
+        card = cards.build(financials(FOOD["financials"], "שנתי 2026", "שנתי 2025", "שנתי 2025"), DETAILS)
+        self.assertEqual(card["period"], "2026-12")
+        self.assertEqual(card["metrics"]["net"]["annual"], 671_000_000)
+
+    def test_bank_and_insurer_layouts(self):
+        bank = cards.build(financials([
+            field("1000", "סך מאזן", "842006000", "768062000", "766665000"),
+            field("1150", "הון עצמי מיוחס לבעלי המניות", "67530000", "63745000", "64677000"),
+            field("1220", "הכנסות ריבית, נטו", "13712000", "13900000", "18103000"),
+            field("1240", "סך הכנסות שאינן מריבית", "4560000", "4936000", "6453000"),
+            field("1290", "רווח נקי מיוחס לבעלי המניות", "6976000", "7724000", "9802000")]), {})
+        self.assertEqual(bank["metrics"]["revenue"]["annual"], (24556000 + 18272000 - 18836000) * 1000)
+        self.assertEqual(bank["metrics"]["net"]["annual"], 9_054_000_000)
+        insurer = cards.build(financials([field("635", "הכנסות מדמי ניהול", "1", "1", "1"),
+                                          field("691", "רווח נקי מיוחס לבעלי מניות", "5", "4", "6")]), {})
+        self.assertNotIn("operating", insurer["metrics"])
+        bank["metrics"]["pretax"] = {"current": 11.7e9, "annual": 14.8e9, "basis": "ttm"}
+        self.assertEqual(cards.baselines(bank, [], FX)["operating"], (14.8e9, "מהרווח לפני מס ב-12 חודשים"))
+        self.assertNotIn("operating", cards.baselines(insurer, [], FX))
+
+    def test_reporting_company_in_a_joint_filing(self):
+        issuers = {"1": "ישראל קנדה", "2": "ישראל קנדה מלונ"}
+        self.assertEqual(cards.match_issuer(issuers, "ישראל קנדה מלונ-השלמת מכירה"), "2")
+        self.assertEqual(cards.match_issuer(issuers, "ישראל קנדה-השלמת מכירה"), "1")
+        self.assertEqual(cards.match_issuer(issuers, "אחרת-עסקה"), "")
+        self.assertEqual(cards.match_issuer(None, "x"), "")
+
+    def test_unknown_layout_is_refused(self):
+        for head in ({"now": "רבעון אחר"}, {"currency": "מיליוני ש\"ח"}, {"currency": "אלפי ין"}):
+            with self.assertRaises(ValueError):
+                cards.build(financials([], **head), {})
+
+    def test_gain_is_measured_against_profit_and_equity(self):
+        item = self.one('החברה צפויה לרשום רווח הון המוערך בכ-630-650 מיליון ש"ח בגין מדידה מחדש')
+        self.assertEqual([r["base"] for r in item["ratios"]], ["net", "equity"])
+        self.assertAlmostEqual(item["pct"], 640 / 798 * 100, places=1)
+        text = cards.impact_text([item], self.card, FX)
+        for piece in ("630–650 מיליון ₪", "80% מהרווח הנקי ב-12 חודשים", "17% מההון העצמי", "גבוהה מאוד", "ספטמבר 2026"):
+            self.assertIn(piece, text)
+        self.assertNotIn("שער יציג", text)
+
+    def test_amount_scale_and_currency_must_match_the_filing(self):
+        gain = 'רווח הון של 640 מיליון ש"ח'
+        self.assertIsNotNone(self.one(gain, amount="640", amount_high=""))
+        self.assertIsNone(self.one(gain, amount="650", amount_high=""))
+        self.assertIsNone(self.one(gain, amount="640", amount_high="", scale="billion"))
+        self.assertIsNone(self.one(gain, amount="640", amount_high="", scale="thousand"))
+        self.assertIsNone(self.one(gain, amount="640", amount_high="", currency="USD"))
+        self.assertIsNone(self.one(gain, amount="64", amount_high=""))
+        self.assertIsNone(self.one(gain, amount="640", amount_high="", currency="JPY"))
+
+    def test_full_figures_tables_and_bidi_marks(self):
+        self.assertIsNotNone(self.one('סך הדיבידנד: 530,000,000 ש"ח', metric="dividend", amount="530", amount_high=""))
+        self.assertIsNotNone(self.one('במיליוני דולר ארה"ב\nתמורה 125', metric="deal_value", amount="125", amount_high="", currency="USD"))
+        table = 'במיליוני דולר ארה"ב\n' + "שורה " * 20 + '\nהכנסות PPA 9.8\nמועד 12'
+        self.assertIsNotNone(self.one(table, metric="revenue", amount="9.8", amount_high="", currency="USD"))
+        self.assertIsNone(self.one(table, metric="revenue", amount="12", amount_high="", currency="USD"))
+        self.assertIsNotNone(self.one('\u202bבסך של \u202a640\u202c מיליון ש"ח\u202c', amount="640", amount_high=""))
+
+    def test_foreign_amount_is_converted_with_a_dated_rate(self):
+        item = self.one("תמורה של 100 מיליון דולר", metric="deal_value", amount="100", amount_high="", currency="USD")
+        self.assertAlmostEqual(item["pct"], 330.9 / 13181.931 * 100, places=1)
+        self.assertIn("שער יציג 24.12.2026", cards.impact_text([item], self.card, FX))
+        self.assertEqual(cards.quantify(self.card, [impact(metric="deal_value", amount="100", currency="USD")],
+                                        "100 מיליון דולר", [], {"ILS": 1.0}), [])
+
+    def test_long_contract_is_spread_and_share_applied(self):
+        text = 'הסכם בהיקף של 1,000 מיליון ש"ח לתקופה של 10 שנים; חלק החברה 50%'
+        item = self.one(text, metric="revenue", amount="1000", amount_high="", timing="total", years="10", share="50")
+        self.assertAlmostEqual(item["pct"], 50 / 7729 * 100, places=1)
+        self.assertIsNone(self.one(text, metric="revenue", amount="1000", amount_high="", share="40"))
+
+    def test_loss_or_tiny_profit_is_not_a_denominator(self):
+        fields = [dict(f) for f in FOOD["financials"]]
+        for f in fields:
+            if f["fieldCode"] == "691":
+                f.update(valueCurrPeriod="-50000", valuePrevPeriod="10000", valuePrevYear="20000")
+        items = cards.quantify(cards.build(financials(fields), DETAILS), [impact(amount_high="")], '630 מיליון ש"ח', [], FX)
+        self.assertEqual([r["base"] for r in items[0]["ratios"]], ["equity"])
+
+    def test_cited_facts_give_ebitda_and_capacity(self):
+        facts = [{"metric": "EBITDA", "value": '900 מיליון ש"ח', "period": "תחזית 2027", "scope": "מאוחד"},
+                 {"metric": "EBITDA", "value": '200 מיליון ש"ח', "period": "רבעון 3 2026", "scope": "מאוחד"},
+                 {"metric": "EBITDA", "value": '1,000 מיליון ש"ח', "period": "2025", "scope": "מאוחד"},
+                 {"metric": "הספק מחובר", "value": "2,000 MW", "period": "30.9.2026", "scope": "קבוצה"}]
+        bases = cards.fact_bases(facts, FX)
+        self.assertEqual(bases["ebitda"][0], 1e9)
+        item = cards.quantify(self.card, [impact(metric="capacity_mw", amount="376", amount_high="", scale="one", currency="")],
+                              "פרויקט בהספק של כ-376 MW", facts, FX)[0]
+        self.assertAlmostEqual(item["pct"], 18.8, places=1)
+
+    def test_token_amount_is_dropped_and_cash_falls_back_to_assets(self):
+        text = 'תמורה של 1 מיליון ש"ח, רווח של 640 מיליון ש"ח, תקבול של 100 מיליון ש"ח'
+        items = cards.quantify(self.card, [impact(metric="deal_value", amount="1", amount_high=""), impact(amount="640", amount_high="")], text, [], FX)
+        self.assertEqual([i["metric"] for i in items], ["net_profit"])
+        card = {**self.card, "metrics": {k: v for k, v in self.card["metrics"].items() if k != "cfo"}}
+        item = cards.quantify(card, [impact(metric="cash_flow", amount="100", amount_high="")], text, [], FX)[0]
+        self.assertEqual((item["ratios"][0]["base"], round(item["pct"], 1)), ("assets", 1.1))
+
+    def test_malformed_impacts_are_ignored(self):
+        for bad in (None, "x", [1], [{}], [impact(metric="hype")], [impact(amount="הרבה")], [impact(what="")]):
+            self.assertEqual(cards.quantify(self.card, bad, '640 מיליון ש"ח', [], FX), [])
+
+    def test_results_only_for_the_same_period(self):
+        text = cards.results_text(self.card, "דוח רבעון 3 לשנת 2026 - דוח iXBRL")
+        self.assertIn("-1.6%", text)
+        self.assertIn("+142.2%", text)
+        for title in ("דוח רבעון 3 לשנת 2025", "דוח תקופתי ושנתי לשנת 2026", "עסקה"):
+            self.assertEqual(cards.results_text(self.card, title), "")
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        self.state = main.State(":memory:")
+        self.addCleanup(self.state.db.close)
+        self.card = cards.build(FOOD, DETAILS)
+
+    def save(self, issuer="746", card=None, updated=None):
+        card = card or self.card
+        with self.state.db:
+            self.state.db.execute("INSERT OR REPLACE INTO company_cards VALUES (?,?,?,?,?)",
+                                  (issuer, card["name"], updated or time.time(), 0, json.dumps(card, ensure_ascii=False)))
+
+    def test_fresh_card_is_reused_and_failure_keeps_the_old_one(self):
+        self.save(updated=time.time() - 3600)
+        with patch.object(cards, "_json", side_effect=AssertionError("network")) as api:
+            self.assertEqual(cards.ensure(self.state.db, "746")["name"], "שטראוס גרופ")
+            api.assert_not_called()
+            self.assertEqual(cards.ensure(self.state.db, "746", 60)["name"], "שטראוס גרופ")
+            self.assertIsNone(cards.ensure(self.state.db, "999"))
+            self.assertIsNone(cards.ensure(self.state.db, "../x"))
+
+    def test_background_refresh_takes_each_company_once(self):
+        with self.state.db:
+            self.state.db.executemany("INSERT INTO company_reports VALUES (?,?,'[]','material','s')", [("1", "746"), ("2", "662"), ("3", "746")])
+        with patch.object(cards, "rates"), patch.object(cards, "_json", side_effect=lambda u: FOOD if "financials" in u else DETAILS) as api:
+            for _ in range(5):
+                cards.refresh_one(self.state)
+        self.assertEqual(api.call_count, 4)
+        self.assertEqual(cards.status(self.state.db), {"cards": 2, "fresh": 2, "events": 0})
+
+    def test_exchange_rates_are_cached_and_expire(self):
+        answer = {"exchangeRates": [{"key": k, "currentExchangeRate": v, "unit": 1, "lastUpdate": "2026-12-24T13:21:06Z"}
+                                    for k, v in (("USD", 3.309), ("EUR", 3.5368), ("JPY", 2.0))]}
+        with patch.object(cards, "_json", return_value=answer) as api:
+            self.assertEqual(cards.rates(self.state.db)["USD"], 3.309)
+            cards.rates(self.state.db)
+            self.assertEqual(api.call_count, 1)
+        with patch.object(cards, "_json", side_effect=ValueError), patch.object(cards.time, "time", return_value=time.time() + 11 * 86400):
+            self.assertEqual(cards.rates(self.state.db), {"ILS": 1.0})
+
+    def test_history_shows_what_happened_after_the_event(self):
+        items = cards.quantify(self.card, [impact(what="הסכם אספקה", metric="revenue", amount="800", amount_high="", timing="annual")],
+                               '800 מיליון ש"ח', [], FX)
+        cards.record(self.state.db, "10", "746", self.card, items, "material")
+        self.assertNotIn("עד 20", cards.history(self.state.db, "746")[0])
+        later = f"{time.gmtime().tm_year + 1}-12"
+        with self.state.db:
+            self.state.db.execute("INSERT INTO card_periods VALUES ('746',?,?)", (later, json.dumps({"revenue": 7_729_000_000 * 1.08})))
+        line = cards.history(self.state.db, "746")[0]
+        self.assertIn("הסכם אספקה, 10% מההכנסות", line)
+        self.assertIn(f"עד {later} הכנסות ב-12 חודשים: +8.0%", line)
+
+    def test_standing_needs_enough_events(self):
+        items = cards.quantify(self.card, [impact()], '630-650 מיליון ש"ח', [], FX)
+        for n in range(8):
+            self.assertIsNone(cards.rank(self.state.db, items, "תעשיה", "x"))
+            small = [{**items[0], "pct": float(n), "ratios": [{**items[0]["ratios"][0], "pct": float(n)}]}]
+            cards.record(self.state.db, str(n), "1", self.card, small, "material")
+        self.assertEqual(cards.rank(self.state.db, items, "תעשיה", "x"), (100, 8))
+
+    def test_owner_command_returns_the_card(self):
+        subscribers.init(self.state.db)
+        self.save()
+        self.save("747", {**self.card, "name": "שטראוס אחרת"})
+        def ask(chat, text):
+            with self.state.db:
+                self.state.db.execute("DELETE FROM subscriber_messages")
+                subscribers.handle(self.state.db, {"update_id": 1, "message": {
+                    "date": time.time() + 9, "chat": {"id": chat, "type": "private"}, "from": {"id": chat}, "text": text}}, "1")
+            return [t for (t,) in self.state.db.execute("SELECT text FROM subscriber_messages")]
+        self.assertIn("רווח נקי לבעלי המניות ב-12 חודשים: 798 מיליון ₪", ask(1, "/card שטראוס גרופ")[0])
+        self.assertIn("נמצאו כמה חברות", ask(1, "/card שטראוס")[0])
+        self.assertIn("אין עדיין כרטיס", ask(1, "/card לא קיימת")[0])
+        self.assertIn("יש לכתוב שם", ask(1, "/card")[0])
+        self.assertEqual(ask(2, "/card שטראוס גרופ"), [])
+
+
+class EvaluateTests(unittest.TestCase):
+    GAIN = 'החברה השלימה את המימוש וצפויה לרשום רווח הון המוערך בכ-630-650 מיליון ש"ח בגין מדידה מחדש'
+
+    def setUp(self):
+        self.state = main.State(":memory:")
+        self.addCleanup(self.state.db.close)
+        with self.state.db:
+            self.state.db.execute("INSERT INTO jobs(id,subject,url) VALUES ('5','שטראוס גרופ-השלמת אופציה','u')")
+            self.state.db.execute("INSERT INTO meta VALUES ('fx',?)", (json.dumps({**FX, "at": time.time(), "tried": time.time()}),))
+        self.answer = {"decision": "material", "duplicate_of": "", "company": "x", "title": "השלמת אופציה", "reported_at": "24.12.2026",
+                       "summary": "השלמת מימוש", "importance": "איחוד לראשונה", "impact": "חיובי", "confidence": "גבוהה",
+                       "missing": "", "sector": "מזון", "facts": [], "impacts": [impact()]}
+
+    def evaluate(self):
+        def collect(url, context):
+            context.update(issuer="746", issuer_name="שטראוס גרופ", title="השלמת אופציה", published="2026-12-24")
+            return ["d"], [{"text": "מקור: d"}, {"text": self.GAIN}]
+        with patch.object(main, "collect_documents", side_effect=collect), \
+                patch.object(cards, "_json", side_effect=lambda u: FOOD if "financials" in u else DETAILS), \
+                patch.object(main, "analyze_with_backup", side_effect=lambda *a: json.loads(json.dumps(self.answer))) as model:
+            result = main.evaluate(self.state, "5", "u", "m", "k")
+            self.parts = [p.get("text", "") for p in model.call_args.args[1]]
+            return result[0]
+
+    def test_alert_carries_the_percentages_and_model_sees_the_card(self):
+        a = self.evaluate()
+        self.assertTrue(any(p.startswith("כרטיס חברה") and "13.18 מיליארד ₪" in p for p in self.parts))
+        text = main.alert_text(a, "https://maya/5", [])
+        self.assertIn("80% מהרווח הנקי ב-12 חודשים", text)
+        self.assertNotIn("impacts", a)
+        self.assertEqual(self.state.db.execute("SELECT rid,metric,decision FROM card_events").fetchall(), [("5", "net_profit", "material")])
+
+    def test_percentages_never_push_an_alert_over_the_telegram_limit(self):
+        a = self.evaluate()
+        a["summary"] = "א" * 3800
+        text = main.alert_text(a, "https://maya/5", [])
+        self.assertFalse("📐" in text)
+        self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+
+    def test_large_verified_effect_gets_one_second_look(self):
+        self.answer["decision"] = "not_material"
+        with self.assertRaises(main.WorkDeferred):
+            self.evaluate()
+        self.assertIn("80%", self.state.get("economic_review:5"))
+        self.answer["economic_assessment"] = "שינוי: רווח חד פעמי; מנגנון: מדידה מחדש; היקף: 640 מיליון; תנאים: הושלמו במלואם"
+        self.assertEqual(self.evaluate()["decision"], "not_material")
+
+    def test_amount_taken_from_the_card_is_rejected(self):
+        self.answer["impacts"] = [impact(metric="deal_value", amount="13.18", amount_high="", scale="billion")]
+        self.assertNotIn("quant", self.evaluate())
+
+    def test_analysis_survives_without_a_card(self):
+        with patch.object(cards, "ensure", return_value=None):
+            a = self.evaluate()
+        self.assertEqual(a["decision"], "material")
+        self.assertNotIn("📐", main.alert_text(a, "https://maya/5", []))
+
+    def test_model_answer_keeps_impacts_through_validation(self):
+        checked = main.checked_result(json.loads(json.dumps(self.answer)), [], {})
+        self.assertEqual(checked["impacts"][0]["amount"], "630")
+        self.answer.pop("impacts")
+        self.assertEqual(main.checked_result(dict(self.answer), [], {})["impacts"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

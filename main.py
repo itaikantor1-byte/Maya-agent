@@ -24,6 +24,7 @@ from urllib.parse import urljoin, urlsplit
 import requests
 from bs4 import BeautifulSoup
 
+import cards
 import extract
 import rules
 import economics
@@ -170,6 +171,7 @@ class State:
         CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, text TEXT, status TEXT DEFAULT 'pending');
         ''')
         self.db.commit()
+        cards.init(self.db)
 
     def get(self, key):
         r = self.db.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
@@ -452,6 +454,8 @@ def api_documents(url, context=None):
         if len(companies) == 1 and str(companies[0].get("companyId") or "").isdigit():
             context["issuer"] = str(companies[0]["companyId"])
             context["issuer_name"] = str(companies[0].get("name") or "").strip()
+        elif len(companies) <= 5:
+            context["issuers"] = {str(c.get("companyId") or ""): str(c.get("name") or "").strip() for c in companies}
         context["title"] = title
         context["published"] = str(data.get("publishDate") or "")
     return urls
@@ -644,7 +648,7 @@ SECTOR_PLAYBOOK = '''
 - אשראי חוץ-בנקאי: היקף תיק האשראי, מרווח, הפרשות וחובות בעייתיים, מינוף ומקורות מימון.
 - תיירות ומלונאות: תפוסה, מחיר ממוצע לחדר (ADR), RevPAR.
 לכל סקטור אחר בחר את 4–6 המדדים המקובלים בו. בשדה importance הצג את מדדי הסקטור המרכזיים ואת השינוי בהם, ובשדה missing ציין אילו מדדי מפתח של הסקטור לא נמצאו במסמכים. אל תמציא מדד שאינו מופיע במקור.'''
-SYSTEM = SYSTEM.replace("סכום שדות הטקסט עד 2700 תווים", "סכום שדות הטקסט עד 3300 תווים") + SECTOR_PLAYBOOK + economics.POLICY
+SYSTEM = SYSTEM.replace("סכום שדות הטקסט עד 2700 תווים", "סכום שדות הטקסט עד 3300 תווים") + SECTOR_PLAYBOOK + economics.POLICY + cards.IMPACT_POLICY
 FIELDS = ["decision", "duplicate_of", "company", "title", "reported_at", "summary", "importance", "impact", "confidence", "missing", "sector"]
 
 
@@ -698,6 +702,8 @@ def analyze(parts, previous, model, key, *, backup_available=None):
     fact_fields = ("metric", "value", "period", "scope", "source", "page")
     schema["properties"]["facts"] = {"type": "array", "items": {"type": "object",
         "properties": {k: {"type": "string"} for k in fact_fields}, "required": list(fact_fields)}}
+    schema["properties"]["impacts"] = {"type": "array", "items": {"type": "object",
+        "properties": {k: {"type": "string"} for k in cards.IMPACT_FIELDS}, "required": list(cards.IMPACT_FIELDS)}}
     body = {"systemInstruction": {"parts": [{"text": SYSTEM}]},
             "contents": [{"role": "user", "parts": [{"text": "התראות קודמות לצורך השוואה בלבד: " + json.dumps(previous, ensure_ascii=False)}] + parts}],
             "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema}}
@@ -770,6 +776,7 @@ def checked_result(a, parts, previous):
     sources = {p["text"].removeprefix("מקור: ") for p in parts if p.get("text", "").startswith("מקור: ")}
     facts = a.pop("facts", [])
     assessment = a.pop("economic_assessment", "")
+    impacts = a.pop("impacts", [])
     validate_analysis(a, previous)
     check_adjustment_numbers(a, parts)
     if economics.assessment_valid(assessment):
@@ -778,6 +785,7 @@ def checked_result(a, parts, previous):
                   and all(isinstance(f.get(k), str) and len(f[k]) <= 350 for k in fact_fields)
                   and all(f[k].strip() for k in fact_fields if k != "page")
                   and f["source"] in sources][:12] if isinstance(facts, list) else []
+    a["impacts"] = cards.clean(impacts)
     return a
 
 
@@ -940,7 +948,7 @@ def analyze_chat(parts, previous, url, api_key, model, label, max_chars=0, max_t
     text = "\n\n".join(p["text"] for p in parts)
     if max_chars and len(text) > max_chars:
         raise ValueError("input exceeds provider limit")
-    fields = ", ".join(FIELDS) + ", facts"
+    fields = ", ".join(FIELDS) + ", facts, impacts"
     body = {"model": model,
             "messages": [{"role": "system", "content": SYSTEM + "\nהחזר אובייקט JSON יחיד עם השדות: " + fields},
                          {"role": "user", "content": "התראות קודמות לצורך השוואה בלבד: "
@@ -1264,12 +1272,16 @@ def alert_text(a, url, docs, subject=""):
     heading = "למה הדיווח מהותי לחברה — הערכה" if a["decision"] == "material" else "נימוק הסיווג — הערכה"
     sector = (a.get("sector") or "").strip()
     missing = (a.get("missing") or "").strip()
-    return (f"{label}\n📢 {a['company']} — {a['title']}\n"
+    head = (f"{label}\n📢 {a['company']} — {a['title']}\n"
             + (f"🏷️ סקטור: {sector}\n" if sector else "") + f"{a['reported_at']}\n\n"
             f"תקציר נאמן (לא ציטוט מלא):\n{a['summary']}\n\n"
-            f"{heading}:\n{a['importance']}\n\n"
-            f"השפעה: {a['impact']} | ביטחון: {a['confidence']}\n"
+            f"{heading}:\n{a['importance']}\n\n")
+    tail = (f"השפעה: {a['impact']} | ביטחון: {a['confidence']}\n"
             + (f"מידע חסר ותנאים: {missing}\n" if missing else "") + f"\n{url}\n" + "\n".join(docs[:2]))
+    quant = (a.get("quant") or "").strip()
+    full = head + (quant + "\n\n" if quant else "") + tail
+    # Telegram refuses messages over 4096 UTF-16 units: the percentages must never cost the alert itself.
+    return full if len(full.encode("utf-16-le")) // 2 <= 4096 else head + tail
 
 
 # Exchange titles may use either ענין or עניין.
@@ -1489,6 +1501,8 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
             return exact, docs, issuer
     if documents_only:
         raise NeedsModel()
+    filing_text = "\n".join([p["text"] for p in parts if "text" in p]
+                            + [e.get("text", "") for e in context.get("economic_evidence", [])])
     parts = list(parts)
     economic_parts, economic_sources = economics.context(state.db, issuer, rid, context.get("title", ""),
         parts, context.get("economic_evidence", []), context.get("published", ""))
@@ -1508,6 +1522,12 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
             "אם חסרה ראיה קריטית החזר unknown. הנימוק הקודם כנתון לבדיקה בלבד: " + reviewed[:1000]})
     if facts:
         parts.insert(0, {"text": "רקע היסטורי בלבד – נתוני החברה מדיווחים קודמים: " + json.dumps(facts, ensure_ascii=False)})
+    # A new periodic report changes the baseline itself: look again soon instead of once a day.
+    card_issuer = issuer or cards.match_issuer(context.get("issuers"), subject[0] if subject else "")
+    card = cards.ensure(state.db, card_issuer, 900 if financial_review else 20 * 3600) if card_issuer else None
+    if card:
+        parts.insert(0, {"text": cards.card_text(state.db, card_issuer, card,
+            heading="כרטיס חברה, נתוני בסיס רשמיים ממאיה שאינם חלק מהדיווח: " + card["name"])})
     official_title = context.get("title", "")
     # The authorized Maya email identifies the listed issuer, not a subsidiary in an annex.
     issuer_name = context.get("issuer_name") or reporting_company(subject[0] if subject else "", official_title)
@@ -1527,8 +1547,21 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
         raise
     except Exception as exc:
         raise AnalysisFailure("analysis request failed") from exc
-    if (economics.needs_review(a, parts) or economics.financial_event_only_rejection(a, financial_review)) and not reviewed:
-        state.set(review_key, a.get("importance", "")[:1000] or "review")
+    fx = cards.rates(state.db) if card else {}
+    measured = cards.quantify(card, a.pop("impacts", []), filing_text, facts, fx)
+    if measured:
+        a["quant"] = cards.impact_text(measured, card, fx, cards.rank(state.db, measured, card["branch"], rid))
+        LOG.info("Report %s quantified pct=%.1f metrics=%s decision=%s", rid, max(i["pct"] for i in measured),
+                 ",".join(i["metric"] for i in measured), a["decision"])
+    elif financial_review:
+        a["quant"] = cards.results_text(card, official_title)
+    # A verified large effect on the company contradicts "not material": ask once more, with the numbers.
+    contradiction = (a["decision"] == "not_material" and cards.significant(measured)
+                     and not excluded_notice(official_title))
+    if (contradiction or economics.needs_review(a, parts)
+            or economics.financial_event_only_rejection(a, financial_review)) and not reviewed:
+        reason = (a["quant"] + "\n" if contradiction else "") + a.get("importance", "")
+        state.set(review_key, reason[:1000] or "review")
         LOG.info("Report %s economic_review requested", rid)
         raise WorkDeferred(2)
     if reviewed and economics.financial_event_only_rejection(a, financial_review):
@@ -1554,6 +1587,8 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
         a["title"] = context["title"]
     if issuer_name:
         a["company"] = issuer_name
+    if card and not historical and a["decision"] in ("material", "not_material"):
+        cards.record(state.db, rid, card_issuer, card, measured, a["decision"])
     return a, docs, issuer
 
 
@@ -1844,6 +1879,7 @@ def health(state, window=86400):
         "outbox": outbox,
         "gemini_requests_today": {k.split(":used:")[0]: int(v) for k, v in state.db.execute(
             "SELECT k,v FROM meta WHERE k LIKE ?", ("%:used:" + str(int((now - 8 * 3600) // 86400)),))},
+        "company_cards": cards.status(state.db),
         "provider_cooldown_seconds": {k[:-7]: max(0, round(float(v) - now)) for k, v in state.db.execute(
             "SELECT k,v FROM meta WHERE k LIKE '%\\_resume' ESCAPE '\\'") if float(v) > now},
     }
@@ -2151,6 +2187,7 @@ def main():
              ("subscription_updates", 5, subscribers.poll, (os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"])),
              ("subscription_delivery", 5, subscribers.deliver, (os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"], MAX_ALERT_AGE)),
              ("mail_watchdog", 60, mail_watchdog, (os.environ["TELEGRAM_CHAT_ID"],)),
+             ("cards", 45, cards.refresh_one, ()),
              ("health", 1800, log_health, ()),
              ("mail_cleanup", 120, trash_sent_mail, ())]
     workers = [threading.Thread(target=run_loop, args=(os.environ["STATE_DB"], *loop),
@@ -2159,6 +2196,7 @@ def main():
         worker.start()
     LOG.info("Private subscriptions %s active; owner approval required", subscribers.VERSION)
     LOG.info("Economic context %s active", economics.VERSION)
+    LOG.info("Company cards %s active", cards.VERSION)
     LOG.info("Maya monitor started with independent mail, analysis and delivery loops")
     for worker in workers:
         worker.join()

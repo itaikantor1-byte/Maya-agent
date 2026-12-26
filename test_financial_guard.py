@@ -6,6 +6,7 @@ import re
 import sqlite3
 import types
 import unittest
+import cards
 import economics
 
 BAD = {'decision': 'not_material', 'summary': 'הדוח הרבעוני לשנת 2026 אינו מכיל מידע מהותי אודות עסקה או שינוי בעלות', 'importance': 'אין מידע על עסקה או שינוי בעלות שמצדיק סיווג מהותי', 'missing': ''}
@@ -38,7 +39,7 @@ class FinancialGuardTests(unittest.TestCase):
         result=dict(BAD)
         calls=[]
         def analyze(*args): calls.append(args);return dict(result)
-        ns=dict(json=json,re=re,economics=economics,LOG=logging.getLogger('test'),WorkDeferred=Deferred,AnalysisRateLimit=type('Rate',(Exception,),{}),AnalysisFailure=type('Failure',(Exception,),{}),rules=types.SimpleNamespace(classify=lambda s:(None,None)),reporting_company=lambda *a:'',adjustment_rows=lambda p:[],event_kind=lambda t:'financial',analyze_with_backup=analyze,insurance_transition=lambda t:False)
+        ns=dict(json=json,re=re,cards=cards,economics=economics,LOG=logging.getLogger('test'),WorkDeferred=Deferred,AnalysisRateLimit=type('Rate',(Exception,),{}),AnalysisFailure=type('Failure',(Exception,),{}),rules=types.SimpleNamespace(classify=lambda s:(None,None)),reporting_company=lambda *a:'',adjustment_rows=lambda p:[],event_kind=lambda t:'financial',analyze_with_backup=analyze,insurance_transition=lambda t:False)
         exec(compile(ast.Module(body=[node],type_ignores=[]),'main.py','exec'),ns)
         with self.assertRaises(Deferred):ns['evaluate'](state,'9999991','unused','mock','mock')
         self.assertEqual(ns['evaluate'](state,'9999991','unused','mock','mock')[0]['decision'],'unknown')
