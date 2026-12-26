@@ -25,6 +25,10 @@ First start establishes a boundary at the latest Maya email and watches subseque
 
 Start: `python main.py`. No startup Telegram message and no Telegram command polling are implemented. The bot pushes analyzed reports automatically. `/check` is not implemented in this version.
 
+## Mailbox outage notice
+
+When Gmail has not been read successfully for `MAIL_OUTAGE_MINUTES` (default 20), the owner gets one Telegram message with the reason, a reminder every 24 hours while it lasts, and a message when the connection is back, including how many reports became too old to send. Subscribers do not get these. It cannot report the whole worker being down; Render's own failure notification covers that.
+
 ## Validation
 
 `python -m unittest discover -v`

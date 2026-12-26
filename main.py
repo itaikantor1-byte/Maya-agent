@@ -31,6 +31,8 @@ import subscribers
 
 LOG = logging.getLogger("maya")
 STOP = threading.Event()
+STARTED = time.time()
+LAST_ERROR = {}  # loop name -> reason of its latest failure, for the outage notice
 SENDER = "maya@mailtase.co.il"
 REPORT = re.compile(r"^/(?:he/)?reports/(?:details/)?(\d+)/?$")
 DOC_HOST = "mayafiles.tase.co.il"
@@ -1912,6 +1914,61 @@ def imap_reason(exc):
     return re.sub(r"[^\w\s\[\]().,:;'/-]", "", str(text))[:200]
 
 
+def hebrew_duration(seconds):
+    minutes = max(1, round(seconds / 60))
+    if minutes < 120:
+        return f"{minutes} דקות"
+    hours = round(minutes / 60)
+    return f"{hours} שעות" if hours < 48 else f"{round(hours / 24)} ימים"
+
+
+MAIL_OUTAGE = float(os.getenv("MAIL_OUTAGE_MINUTES", "20")) * 60
+
+
+def mail_watchdog(state, chat):
+    """Tell the owner on Telegram when Gmail has been unreadable for too long, daily while it lasts, and once it is back.
+
+    Works from the time of the last successful mailbox read, so it also catches a hung mail loop and survives
+    restarts. Goes through the owner's control-message queue: it retries, and never reaches subscribers."""
+    now = time.time()
+    last = state.get("mail_ok")
+    if last is None:
+        state.set("mail_ok", now)  # first start with this feature: count from here
+        return
+    if now - STARTED < 300:
+        return  # after a restart the mail loop first gets a chance to connect
+    last = float(last)
+    outage = state.get("mail_outage")
+    if now - last >= MAIL_OUTAGE:
+        day = int((now - last) // 86400)
+        key = f"outage:{last:.0f}:{day}"
+        text = (f"⚠️ תקלה בבוט: אין גישה ל-Gmail כבר {hebrew_duration(now - last)}.\n"
+                "דיווחים חדשים ממאיה לא נקלטים כרגע. הבוט ממשיך לנסות לבד ויעדכן כשהחיבור יחזור.\n"
+                f"דיווחים בני יותר מ-{MAX_ALERT_AGE / 3600:.0f} שעות לא יישלחו כשהחיבור יחזור.\n"
+                f"סיבה: {LAST_ERROR.get('mail', 'לא ידועה')}")
+        value = f"{last:.0f}"
+    elif outage:
+        start = float(outage)
+        key = f"outage:{outage}:over"
+        text = f"✅ החיבור ל-Gmail חזר אחרי {hebrew_duration(last - start)}. הבוט קולט דיווחים כרגיל."
+        missed = state.db.execute("SELECT COUNT(*) FROM timing WHERE received>=? AND received<?",
+                                  (start, now - MAX_ALERT_AGE)).fetchone()[0]
+        if missed:
+            text += (f"\n{missed} דיווחים מזמן התקלה היו בני יותר מ-{MAX_ALERT_AGE / 3600:.0f} שעות, "
+                     "ולכן לא נותחו ולא נשלחו.")
+        value = ""
+    else:
+        return
+    subscribers.init(state.db)
+    owner = state.db.execute("SELECT v FROM subscriber_meta WHERE k='owner'").fetchone()
+    with state.db:
+        new = not state.db.execute("SELECT 1 FROM subscriber_messages WHERE key=?", (key,)).fetchone()
+        subscribers.queue(state.db, key, owner[0] if owner else str(chat).strip(), text)
+        state.db.execute("INSERT OR REPLACE INTO meta VALUES ('mail_outage',?)", (value,))
+    if new:
+        LOG.warning("Mailbox %s; owner notice queued", "unreadable" if value else "readable again")
+
+
 def run_loop(path, name, interval, action, args):
     state = State(path)
     failures = 0
@@ -1919,12 +1976,15 @@ def run_loop(path, name, interval, action, args):
         while not STOP.is_set():
             try:
                 action(state, *args)
+                if name == "mail":
+                    state.set("mail_ok", time.time())
                 if failures:
                     LOG.info("%s cycle recovered after %d failures", name, failures)
                 failures = 0
             except Exception as exc:
                 failures += 1
                 detail = (" reason=" + imap_reason(exc)) if isinstance(exc, imaplib.IMAP4.error) else ""
+                LAST_ERROR[name] = imap_reason(exc) if isinstance(exc, imaplib.IMAP4.error) else type(exc).__name__
                 LOG.warning("%s cycle failed (%s)%s", name, type(exc).__name__, detail)
             # Repeated mailbox errors: back off (up to 10 minutes) instead of logging in every 30 seconds,
             # which can keep Gmail refusing the account.
@@ -2090,6 +2150,7 @@ def main():
              ("delivery", 5, deliver, (os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"])),
              ("subscription_updates", 5, subscribers.poll, (os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"])),
              ("subscription_delivery", 5, subscribers.deliver, (os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"], MAX_ALERT_AGE)),
+             ("mail_watchdog", 60, mail_watchdog, (os.environ["TELEGRAM_CHAT_ID"],)),
              ("health", 1800, log_health, ()),
              ("mail_cleanup", 120, trash_sent_mail, ())]
     workers = [threading.Thread(target=run_loop, args=(os.environ["STATE_DB"], *loop),
