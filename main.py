@@ -204,7 +204,7 @@ def mail_folder(mail):
 
 def scan(state):
     with imaplib.IMAP4_SSL("imap.gmail.com", timeout=30) as mail:
-        mail.login(os.environ["GMAIL_USER"].strip(), os.environ["GMAIL_APP_PASSWORD"].replace(" ", ""))
+        imap_login(mail)
         folder = mail_folder(mail)
         status, _ = mail.select(folder, readonly=True)
         if status != "OK":
@@ -1864,7 +1864,7 @@ def trash_sent_mail(state):
     if not rows:
         return
     with imaplib.IMAP4_SSL("imap.gmail.com", timeout=30) as mail:
-        mail.login(os.environ["GMAIL_USER"].strip(), os.environ["GMAIL_APP_PASSWORD"].replace(" ", ""))
+        imap_login(mail)
         status, _ = mail.select(all_mail_folder(mail))  # read-write only here, only for these messages
         if status != "OK":
             raise Retryable("mailbox selection")
@@ -1886,6 +1886,20 @@ def trash_sent_mail(state):
                 else:
                     state.db.execute("UPDATE trash SET status=? WHERE mid=?", (result, mid))
             LOG.info("Maya mail cleanup result=%s", result)
+
+
+def imap_login(mail):
+    """Log in with the app password. Since 19.12 Gmail answers LOGIN with 'BAD Failed to parse your command'
+    for this account; SASL PLAIN (AUTHENTICATE PLAIN) is the standard alternative with the same credentials."""
+    user = os.environ["GMAIL_USER"].strip()
+    password = os.environ["GMAIL_APP_PASSWORD"].replace(" ", "").strip()
+    try:
+        return mail.login(user, password)
+    except imaplib.IMAP4.error as exc:
+        if "BAD" not in imap_reason(exc) and "parse" not in imap_reason(exc).lower():
+            raise
+        LOG.info("IMAP LOGIN rejected as unparseable; retrying with AUTHENTICATE PLAIN")
+    return mail.authenticate("PLAIN", lambda _: ("\0" + user + "\0" + password).encode())
 
 
 def imap_reason(exc):
