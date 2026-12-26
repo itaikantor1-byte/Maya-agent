@@ -1,0 +1,579 @@
+"""Company cards: official per-company baselines, percentage materiality, and what past events led to.
+
+Baselines come from Maya's public company endpoints and exchange rates from the Bank of Israel, so a card costs
+nothing and uses no AI. The model only points at an amount in the filing (IMPACT_POLICY); this module checks that
+the amount, its scale and its currency really appear in the document, and does all the arithmetic.
+"""
+import json
+import logging
+import re
+import sqlite3
+import time
+from datetime import datetime, timezone
+
+import requests
+
+LOG = logging.getLogger("maya")
+VERSION = "company-cards-v1"
+API = "https://maya.tase.co.il/api/v1/companies/"
+FX_URL = "https://www.boi.org.il/PublicApi/GetExchangeRates"
+MONTHS = {m: i for i, m in enumerate(
+    "ינואר פברואר מרץ אפריל מאי יוני יולי אוגוסט ספטמבר אוקטובר נובמבר דצמבר".split(), 1)}
+# metric -> Maya field codes (added together): general companies and insurers first, then banks.
+FLOWS = {
+    "revenue": ("הכנסות", (("600",), ("1220", "1240"))),
+    "gross": ("רווח גולמי", (("620",),)),
+    "operating": ("רווח תפעולי", (("635",),)),
+    "pretax": ("רווח לפני מס", (("660",), ("1260",))),
+    "net": ("רווח נקי לבעלי המניות", (("691",), ("1290",), ("690",))),
+    "cfo": ("תזרים מפעילות שוטפת", (("1430",),)),
+}
+STOCKS = {
+    "assets": ("סך מאזן", (("800",), ("1000",))),
+    "equity": ("הון עצמי", (("910",), ("1150",))),
+}
+SYMBOL = {"ILS": "₪", "USD": "$", "EUR": "€", "GBP": "£"}
+
+IMPACT_POLICY = '''
+כימות מהותיות: כשהדיווח כולל סכום כלכלי חדש, החזר גם שדה impacts: מערך של עד 3 פריטים, רק להשפעות החדשות והמרכזיות של הדיווח עצמו, לא לנתוני רקע, לדיווחים קודמים או לכרטיס החברה. בדוח כספי תקופתי או כשאין סכום כזה החזר מערך ריק. כל שדות הפריט הם מחרוזות:
+what: תיאור קצר בעברית, עד 60 תווים; metric: אחד מ-revenue, operating_profit, ebitda, net_profit, cash_flow, deal_value, debt, equity, dividend, capacity_mw, backlog; amount: המספר בלבד בדיוק כפי שהוא כתוב במסמך; amount_high: הקצה העליון אם נכתב טווח, אחרת ריק; scale: one, thousand, million או billion כפי שכתוב במסמך; currency: ILS, USD, EUR או GBP, ריק במגה-ואט; direction: positive או negative לחברה המדווחת; timing: one_time, annual או total (סכום לכמה שנים); years: מספר השנים אם timing הוא total והוא מצוין, אחרת ריק; share: חלק החברה באחוזים רק אם הסכום מתייחס ל-100% מפרויקט או מחברה שאינה בבעלות מלאה, אחרת ריק; status: actual, forecast או conditional.
+deal_value הוא התמורה בעסקה, debt הוא גיוס חוב חדש. אל תרשום תמורת עסקה כרווח או כהכנסה. עלות או חיסכון שנתי הם operating_profit. אל תמיר מטבע ואל תחשב אחוזים מול כרטיס החברה: הקוד מאמת את הסכום מול המסמך ומחשב אותם. סכום שלא מופיע במסמך יידחה.
+כרטיס החברה שמצורף לקלט הוא נתוני בסיס רשמיים להערכת גודל האירוע ביחס לחברה. השתמש בו כדי להכריע אם השינוי מהותי, אך אל תציג נתון ממנו כחדש או כחלק מהדיווח.
+'''
+IMPACT_FIELDS = ("what", "metric", "amount", "amount_high", "scale", "currency", "direction", "timing", "years",
+                 "share", "status")
+SCALE = {"one": 1, "thousand": 1e3, "million": 1e6, "billion": 1e9}
+# metric -> baselines it is compared with. Those marked True set the strength; the others only when none of them exists.
+COMPARE = {
+    "revenue": (("revenue", True),),
+    "operating_profit": (("operating", True),),
+    "ebitda": (("ebitda", True),),
+    "net_profit": (("net", True), ("equity", True)),
+    "cash_flow": (("cfo", True), ("assets", False)),
+    "deal_value": (("market_cap", True), ("assets", False)),
+    "debt": (("liabilities", True), ("bonds", False)),
+    "equity": (("equity", True), ("market_cap", False)),
+    "dividend": (("market_cap", True), ("net", False)),
+    "capacity_mw": (("mw", True),),
+    "backlog": (("backlog", True), ("revenue", False)),
+}
+FLOW_METRICS = {"revenue": "revenue", "operating_profit": "operating", "net_profit": "net", "cash_flow": "cfo"}
+LEVELS = ((25, "גבוהה מאוד"), (10, "גבוהה"), (5, "בינונית"), (1, "נמוכה"), (0, "זניחה"))
+REVIEW_PCT = 10
+
+
+def init(db):
+    db.executescript('''
+    CREATE TABLE IF NOT EXISTS company_cards(issuer TEXT PRIMARY KEY, name TEXT, updated REAL, tried REAL, payload TEXT);
+    CREATE TABLE IF NOT EXISTS card_periods(issuer TEXT, period TEXT, payload TEXT, PRIMARY KEY(issuer, period));
+    CREATE TABLE IF NOT EXISTS card_events(id TEXT PRIMARY KEY, rid TEXT, issuer TEXT, branch TEXT, created REAL,
+      what TEXT, metric TEXT, pct REAL, base TEXT, base_value REAL, base_period TEXT, decision TEXT);
+    CREATE INDEX IF NOT EXISTS card_events_issuer ON card_events(issuer, created);
+    ''')
+
+
+# ---------- building a card ----------
+
+def _num(value):
+    text = str(value if value is not None else "").replace(",", "").replace("%", "").strip()
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _period(text):
+    """'ספטמבר 2026' -> (2026, 9); 'שנתי 2025' -> (2025, 12)."""
+    match = re.fullmatch(r"\s*(\S+)\s+(20\d\d)\s*", text or "")
+    if not match:
+        return None
+    month = 12 if match[1] == "שנתי" else MONTHS.get(match[1])
+    return (int(match[2]), month) if month else None
+
+
+def _currency(name):
+    name = name or ""
+    if "דולר" in name:
+        return "USD"
+    if "אירו" in name or "יורו" in name:
+        return "EUR"
+    if "ש" in name and "ח" in name or "שקל" in name:
+        return "ILS"
+    return None
+
+
+def build(financials, details):
+    """One card from Maya's /financials and /details answers. Money is in full units of the reporting currency,
+    except market value and traded bonds, which Maya always states in shekels."""
+    head = financials.get("headline") or {}
+    now, before, year = (_period(head.get(k)) for k in ("currPeriodHeadLine", "prevPeriodHeadLine", "prevYearHeadLine"))
+    currency = _currency(head.get("currencyName"))
+    if not now or not currency or "אלפי" not in head.get("currencyName", ""):
+        raise ValueError("unsupported financials format")
+    fields = {f.get("fieldCode"): f for f in financials.get("financials") or []}
+
+    def read(options, column):
+        for codes in options:
+            values = [_num(fields[c].get(column)) if c in fields else None for c in codes]
+            if all(v is not None for v in values):
+                return sum(values) * 1000
+        return None
+
+    # Insurers use code 635 for management fees, not operating profit.
+    operating_ok = "תפעולי" in (fields.get("635") or {}).get("fieldName", "")
+    comparable = bool(before and before == (now[0] - 1, now[1]))
+    metrics = {}
+    for key, (label, options) in FLOWS.items():
+        if key == "operating" and not operating_ok:
+            continue
+        current, prior, annual = (read(options, c) for c in ("valueCurrPeriod", "valuePrevPeriod", "valuePrevYear"))
+        if current is None:
+            continue
+        if now[1] == 12:
+            last12, basis = current, "ttm"
+        elif comparable and year == (now[0] - 1, 12) and prior is not None and annual is not None:
+            last12, basis = annual + current - prior, "ttm"
+        else:
+            last12, basis = annual, "year"
+        metrics[key] = {"label": label, "current": current, "prior": prior if comparable else None,
+                        "annual": last12, "basis": basis}
+    for key, (label, options) in STOCKS.items():
+        value = read(options, "valueCurrPeriod")
+        if value is not None:
+            metrics[key] = {"label": label, "current": value}
+    securities = details.get("secrities") or []
+    bonds = sum((_num(s.get("marketCap")) or 0) * 1e6 for s in securities if 'אג' in (s.get("securityType") or ""))
+    return {"name": (details.get("name") or head.get("companyShortName") or "").strip(),
+            "branch": (details.get("branch") or "").strip(), "sub_branch": (details.get("subBranch") or "").strip(),
+            "about": " ".join((details.get("companyActivites") or "").split())[:200],
+            "currency": currency, "period": f"{now[0]}-{now[1]:02d}", "period_text": head["currPeriodHeadLine"].strip(),
+            "market_cap": (_num(details.get("marketValue")) or 0) * 1000 or None, "bonds": bonds or None,
+            "metrics": metrics}
+
+
+def _json(url):
+    response = requests.get(url, timeout=(10, 20), allow_redirects=False, headers={"Accept": "application/json"})
+    if response.status_code != 200 or "json" not in response.headers.get("Content-Type", ""):
+        raise ValueError("HTTP " + str(response.status_code))
+    return response.json()
+
+
+def load(db, issuer):
+    row = db.execute("SELECT payload,updated FROM company_cards WHERE issuer=?", (str(issuer),)).fetchone()
+    return {**json.loads(row[0]), "updated": row[1]} if row and row[0] else None
+
+
+def ensure(db, issuer, max_age=20 * 3600):
+    """The company's card, refreshed when older than max_age. Never raises: an old card or None is returned instead."""
+    issuer = str(issuer or "")
+    if not re.fullmatch(r"\d{1,9}", issuer):
+        return None
+    try:
+        card, now = load(db, issuer), time.time()
+        if card and now - card["updated"] < max_age:
+            return card
+        with db:
+            db.execute("INSERT INTO company_cards(issuer,tried) VALUES (?,?) "
+                       "ON CONFLICT(issuer) DO UPDATE SET tried=excluded.tried", (issuer, now))
+        fresh = build(_json(API + issuer + "/financials"), _json(API + issuer + "/details"))
+        with db:
+            db.execute("UPDATE company_cards SET name=?,updated=?,payload=? WHERE issuer=?",
+                       (fresh["name"], now, json.dumps(fresh, ensure_ascii=False), issuer))
+            db.execute("INSERT OR REPLACE INTO card_periods VALUES (?,?,?)", (issuer, fresh["period"], json.dumps(
+                {k: m["annual"] for k, m in fresh["metrics"].items() if m.get("annual") is not None})))
+        return {**fresh, "updated": now}
+    except Exception as exc:
+        LOG.warning("Company card %s not refreshed (%s)", issuer, type(exc).__name__)
+        try:
+            return load(db, issuer)
+        except Exception:
+            return None
+
+
+def refresh_one(state):
+    """Background upkeep: one company per call, oldest first, each company about once a day."""
+    now = time.time()
+    rates(state.db)
+    row = state.db.execute(
+        "SELECT k.issuer FROM (SELECT DISTINCT issuer FROM company_reports UNION SELECT issuer FROM company_cards) k "
+        "LEFT JOIN company_cards c ON c.issuer=k.issuer WHERE k.issuer GLOB '[0-9]*' "
+        "AND coalesce(c.updated,0)<? AND coalesce(c.tried,0)<? ORDER BY coalesce(c.updated,0), coalesce(c.tried,0) LIMIT 1",
+        (now - 86400, now - 6 * 3600)).fetchone()
+    if row:
+        ensure(state.db, row[0], max_age=0)
+
+
+def rates(db):
+    """Bank of Israel representative rates to the shekel: {'USD': 3.3, ..., 'date': '2026-12-24'} or {}."""
+    row = db.execute("SELECT v FROM meta WHERE k='fx'").fetchone()
+    saved = json.loads(row[0]) if row else {}
+    now = time.time()
+    if now - saved.get("tried", 0) > 6 * 3600:
+        saved["tried"] = now
+        try:
+            fresh = {}
+            for item in _json(FX_URL)["exchangeRates"]:
+                if item["key"] in SYMBOL and float(item["currentExchangeRate"]) > 0:
+                    fresh[item["key"]] = float(item["currentExchangeRate"]) / float(item["unit"])
+                    fresh["date"] = str(item["lastUpdate"])[:10]
+            if "USD" in fresh and "EUR" in fresh:
+                saved.update(fresh, at=now)
+        except Exception as exc:
+            LOG.warning("Exchange rates not refreshed (%s)", type(exc).__name__)
+        with db:
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('fx',?)", (json.dumps(saved),))
+    return {**saved, "ILS": 1.0} if now - saved.get("at", 0) < 10 * 86400 else {"ILS": 1.0}
+
+
+# ---------- checking amounts against the filing ----------
+
+BIDI = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+UNIT_WORDS = {1e3: r"אלף|אלפי|thousand", 1e6: r"מיליון|מליון|מיליוני|מליוני|מיל['׳]|מלש|million|\bmn\b",
+              1e9: r"מיליארד|מליארד|billion|\bbn\b"}
+CURRENCY_WORDS = {"ILS": r"ש[\"״']{0,2}ח|₪|שקל|NIS|ILS", "USD": r"דולר|\$|USD", "EUR": r"אירו|יורו|€|EUR", "GBP": r"פאונד|ליש|£|GBP"}
+
+
+def _spots(number, text):
+    """Positions where this exact number is written in the text (thousands separators removed)."""
+    form = f"{number:.6f}".rstrip("0").rstrip(".")
+    pattern = re.escape(form) + (r"0*" if "." in form else r"(?:\.0+)?")
+    return [m.span() for m in re.finditer(r"(?<![\d.])" + pattern + r"(?!\d|\.\d)", text)]
+
+
+def verified(amount, currency, text):
+    """True when the full amount is written in the filing with a matching scale and no conflicting currency."""
+    for divisor in (1, 1e3, 1e6, 1e9):
+        number = amount / divisor
+        if number < 0.01 or (divisor == 1 and amount < 10000):
+            continue
+        for start, end in _spots(number, text):
+            near = text[max(0, start - 60):end + 60]  # right-to-left PDF text is often reordered within a line
+            if divisor > 1 and not re.search(UNIT_WORDS[divisor], near, re.I):
+                # Tables state their unit once, in the header. Small round numbers prove nothing there.
+                if divisor == 1e9 or (number < 100 and number == int(number)) or not re.search(
+                        r"באלפי|in thousands" if divisor == 1e3 else r"במיליוני|במליוני|in millions", text, re.I):
+                    continue
+            found = {c for c, words in CURRENCY_WORDS.items() if re.search(words, near)}
+            if found and currency not in found:
+                continue
+            if not found and not re.search(CURRENCY_WORDS[currency], text):
+                continue
+            return True
+    return False
+
+
+def clean(items):
+    """Bounded, string-only impacts from the model; anything malformed is dropped."""
+    result = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        row = {k: str(item.get(k) if item.get(k) is not None else "").strip()[:80] for k in IMPACT_FIELDS}
+        if row["metric"] in COMPARE and row["what"] and _num(row["amount"]):
+            result.append(row)
+    return result[:3]
+
+
+# ---------- baselines and percentages ----------
+
+def _fact_value(text):
+    match = re.search(r"-?\d[\d,]*(?:\.\d+)?", BIDI.sub("", text or ""))
+    if not match:
+        return None, None
+    scale = next((s for s, words in sorted(UNIT_WORDS.items(), reverse=True) if re.search(words, text)), 1)
+    currency = next((c for c, words in CURRENCY_WORDS.items() if re.search(words, text)), None)
+    return float(match[0].replace(",", "")) * scale, currency
+
+
+def fact_bases(facts, fx):
+    """Baselines Maya's structured data lacks (EBITDA, connected MW, backlog), from facts cited in earlier filings."""
+    bases = {}
+    for fact in facts or []:
+        metric, value, period, scope = (str(fact.get(k) or "") for k in ("metric", "value", "period", "scope"))
+        if re.search(r"תחזית|צפוי|יעד|forecast|guidance", metric + period + scope, re.I) or "%" in value:
+            continue
+        number, currency = _fact_value(value)
+        if not number or number <= 0:
+            continue
+        group = not re.search(r"מגזר|פרויקט", scope)
+        if "ebitda" not in bases and group and re.match(r"EBITDA|אי\.?בי", metric, re.I) and currency in fx \
+                and re.fullmatch(r"(?:שנת |שנתי |FY ?)?(20\d\d)|(20\d\d)-01-01 עד \2-12-31", period.strip()):
+            bases["ebitda"] = (number * fx[currency], f"מה-EBITDA ({period.strip()})")
+        if "mw" not in bases and group and re.search(r"הספק", metric) and re.search(r"מחובר|פעיל|מניב", metric) \
+                and re.search(r"MW|מגה", value) and not re.search(r"MWh|שעה", value, re.I):
+            bases["mw"] = (number, f"מההספק המחובר ({period.strip()})")
+        if "backlog" not in bases and re.search(r"צבר (?:הזמנות|עבודות)", metric) and currency in fx:
+            bases["backlog"] = (number * fx[currency], f"מצבר ההזמנות ({period.strip()})")
+    return bases
+
+
+def baselines(card, facts, fx):
+    """Baseline -> (value in shekels, Hebrew label). Loss-making or near-zero profit is no basis for a percentage."""
+    result = fact_bases(facts, fx)
+    rate, metrics = fx.get(card["currency"]), card["metrics"]
+    if card.get("market_cap"):
+        result["market_cap"] = (card["market_cap"], "משווי השוק")
+    if card.get("bonds"):
+        result["bonds"] = (card["bonds"], 'מהאג"ח הסחיר של החברה')
+    if not rate:
+        return result
+    current = {k: m["current"] * rate for k, m in metrics.items()}
+    if current.get("assets", 0) > 0:
+        result["assets"] = (current["assets"], "מסך המאזן")
+    if current.get("equity", 0) > 0:
+        result["equity"] = (current["equity"], "מההון העצמי")
+        if current.get("assets", 0) > current["equity"]:
+            result["liabilities"] = (current["assets"] - current["equity"], "מסך ההתחייבויות")
+    names = {"revenue": "מההכנסות", "operating": "מהרווח התפעולי", "pretax": "מהרווח לפני מס", "net": "מהרווח הנקי", "cfo": "מהתזרים השוטף"}
+    for key, name in names.items():
+        annual = (metrics.get(key) or {}).get("annual")
+        if not annual or annual <= 0 or (key != "revenue" and annual * rate < 0.01 * abs(current.get("equity") or 0)):
+            continue
+        result[key] = (annual * rate, name + (" ב-12 חודשים" if metrics[key]["basis"] == "ttm" else " בשנה הקודמת"))
+    # Banks and insurers report no operating profit; profit before tax is the closest line.
+    result.setdefault("operating", result.pop("pretax", None))
+    return {k: v for k, v in result.items() if v}
+
+
+def quantify(card, impacts, text, facts, fx):
+    """Turn the model's pointers into verified percentages. Returns [] when nothing could be verified."""
+    if not card or not impacts:
+        return []
+    text = re.sub(r"(?<=\d),(?=\d{3})", "", BIDI.sub("", text))
+    bases, result = baselines(card, facts, fx), []
+    for row in clean(impacts):
+        low, high = abs(_num(row["amount"])), abs(_num(row["amount_high"]) or 0)
+        scale, currency, share, years = SCALE.get(row["scale"], 1), row["currency"], _num(row["share"]), _num(row["years"])
+        reason = None
+        if row["metric"] == "capacity_mw":
+            scale = 1
+            if not any(re.search(r"MW|מגה", text[max(0, s - 30):e + 30]) for s, e in _spots(low, text)):
+                reason = "amount"
+        elif currency not in SYMBOL or currency not in fx:
+            reason = "currency"
+        elif not verified(low * scale, currency, text):
+            reason = "amount"
+        if share is not None and (not 0 < share < 100 or not _spots(share, text)):
+            reason = reason or "share"
+        if reason:
+            LOG.info("Impact rejected metric=%s reason=%s", row["metric"], reason)
+            continue
+        if high <= low or not (row["metric"] == "capacity_mw" or verified(high * scale, currency, text)):
+            high = 0
+        amount = (low + (high or low)) / 2 * scale * (share or 100) / 100
+        spread = row["timing"] == "total" and row["metric"] in ("revenue", "operating_profit", "ebitda", "net_profit", "cash_flow")
+        yearly = amount / years if spread and years and years >= 1 and _spots(years, text) else amount
+        ratios = []
+        for base, counts in COMPARE[row["metric"]]:
+            if base in bases:
+                value, label = bases[base]
+                pct = yearly * (1 if row["metric"] == "capacity_mw" else fx[currency]) / value * 100
+                ratios.append({"base": base, "label": label, "pct": round(pct, 2), "counts": counts, "value": value})
+        if not any(r["counts"] for r in ratios):
+            ratios = [{**r, "counts": True} for r in ratios]
+        main = [r["pct"] for r in ratios if r["counts"]]
+        if not main:
+            LOG.info("Impact without a baseline metric=%s", row["metric"])
+            continue
+        unit = " MW" if row["metric"] == "capacity_mw" else SYMBOL[currency]
+        shown = money(low * scale, unit, high * scale)
+        notes = []
+        if share:
+            notes.append(f"חלק החברה {share:g}%")
+        if spread:
+            notes.append(f"בממוצע לשנה על פני {years:g} שנים" if yearly != amount else "סכום לכל התקופה, מול שנה אחת")
+        elif row["timing"] == "annual":
+            notes.append("לשנה")
+        elif row["metric"] in FLOW_METRICS:
+            notes.append("חד-פעמי")
+        if row["status"] == "conditional":
+            notes.append("מותנה")
+        elif row["status"] == "forecast":
+            notes.append("תחזית")
+        result.append({"what": row["what"], "metric": row["metric"], "amount": shown, "notes": notes,
+                       "negative": row["direction"] == "negative", "ratios": ratios, "pct": max(main)})
+    # A token amount next to a real one is noise.
+    return [i for i in result if i["pct"] >= 0.1] or result[:1]
+
+
+def match_issuer(issuers, subject):
+    """The reporting company in a filing that names several: the one whose name opens the Maya mail subject."""
+    names = {i: n for i, n in (issuers or {}).items() if n and (subject or "").startswith(n)}
+    return max(names, key=lambda i: len(names[i])) if names else ""
+
+
+def level(pct):
+    return next(name for floor, name in LEVELS if pct >= floor)
+
+
+def significant(items):
+    """A verified business effect big enough that 'not material' deserves a second look."""
+    return any(i["pct"] >= REVIEW_PCT and i["metric"] not in ("debt", "dividend") for i in items)
+
+
+# ---------- texts ----------
+
+def money(value, unit="₪", high=0):
+    for size, word in ((1e9, " מיליארד"), (1e6, " מיליון"), (1, "")):
+        if abs(value) >= size:
+            break
+    digits = 2 if size == 1e9 else 1
+    form = lambda v: f"{v / size:,.{digits}f}".rstrip("0").rstrip(".") if size > 1 else f"{v:,.0f}"
+    return (form(value) + ("–" + form(high) if high else "") + word + (unit if unit.startswith(" ") else " " + unit)).strip()
+
+
+def percent(pct):
+    if pct < 0.1:
+        return "פחות מ-0.1%"
+    if pct >= 1000:
+        return f"פי {pct / 100:.0f}"
+    return f"{pct:.0f}%" if pct >= 10 else f"{pct:.1f}%"
+
+
+def rank(db, items, branch, rid):
+    """Where the main percentage stands among measured events of the same kind in the same industry."""
+    top = max(items, key=lambda i: i["pct"])
+    past = [r[0] for r in db.execute("SELECT pct FROM card_events WHERE metric=? AND branch=? AND rid<>?",
+                                     (top["metric"], branch, str(rid)))]
+    return (round(100 * sum(p < top["pct"] for p in past) / len(past)), len(past)) if len(past) >= 8 else None
+
+
+def impact_text(items, card, fx, standing=None):
+    if not items:
+        return ""
+    lines = ["📐 כמה זה ביחס לחברה (חישוב אוטומטי):"]
+    for item in items:
+        parts = [f"{percent(r['pct'])} {r['label']}" for r in item["ratios"]]
+        notes = f" ({', '.join(item['notes'])})" if item["notes"] else ""
+        lines.append(f"• {item['what']}: {'−' if item['negative'] else ''}{item['amount']}{notes} ≈ " + ", ".join(parts))
+    top = max(i["pct"] for i in items)
+    lines.append(f"עוצמה ביחס לחברה: {level(top)} ({percent(top)})")
+    if standing:
+        lines.append(f"גדול מ-{standing[0]}% מתוך {standing[1]} אירועים דומים שנמדדו בענף")
+    foreign = any(s in i["amount"] for i in items for s in "$€£") or card["currency"] != "ILS"
+    rate_date = ".".join(reversed(fx["date"].split("-"))) if foreign and fx.get("date") else ""
+    lines.append(f"בסיס: נתוני מאיה ל{card['period_text']}" + (f", שער יציג {rate_date}" if rate_date else ""))
+    return "\n".join(lines)
+
+
+def results_text(card, title):
+    """For a new periodic report: change against the same period last year, once Maya's data covers that period."""
+    match = re.search(r"(?:רבעון\s*(\d)|(שנתי|תקופתי)|(חצי)).*?(20\d\d)", title or "")
+    if not card or not match:
+        return ""
+    month = int(match[1]) * 3 if match[1] else 6 if match[3] else 12
+    if card["period"] != f"{match[4]}-{month:02d}":
+        return ""
+    lines = []
+    for key in ("revenue", "operating", "net", "cfo"):
+        m = card["metrics"].get(key)
+        if not m or m.get("prior") is None:
+            continue
+        change = growth(m["current"], m["prior"])
+        lines.append(f"• {m['label']}: {money(m['current'], SYMBOL[card['currency']])} מול "
+                     f"{money(m['prior'], SYMBOL[card['currency']])}" + (f" ({change})" if change else ""))
+    return "\n".join([f"📐 השינוי מול אשתקד, מתחילת השנה עד {card['period_text']} (נתוני מאיה):"] + lines) if lines else ""
+
+
+def growth(now, before):
+    if not before:
+        return ""
+    if before < 0 or now < 0:
+        return "מעבר לרווח" if before < 0 <= now else "מעבר להפסד" if now < 0 <= before else ""
+    return f"{(now - before) / before * 100:+.1f}%"
+
+
+def history(db, issuer, limit=5):
+    """Measured past events and how the same line has moved since, once a later report exists."""
+    lines = []
+    periods = [(p, json.loads(v)) for p, v in db.execute(
+        "SELECT period,payload FROM card_periods WHERE issuer=? ORDER BY period", (str(issuer),))]
+    for created, what, metric, pct, base, value, period in db.execute(
+            "SELECT created,what,metric,pct,base,base_value,base_period FROM card_events WHERE issuer=? "
+            "ORDER BY created DESC LIMIT ?", (str(issuer), limit)):
+        line = f"{datetime.fromtimestamp(created, timezone.utc):%d.%m.%Y}: {what}, {percent(pct)} {base}"
+        key = FLOW_METRICS.get(metric)
+        month = f"{datetime.fromtimestamp(created, timezone.utc):%Y-%m}"
+        later = [(p, v[key]) for p, v in periods if key and p > max(period, month) and v.get(key) is not None]
+        if later and value:
+            # Judge after about a year when possible: the first period at least 12 months after the event.
+            due = f"{int(month[:4]) + 1}{month[4:]}"
+            when, actual = next((x for x in later if x[0] >= due), later[-1])
+            line += f"; עד {when} {FLOWS[key][0]} ב-12 חודשים: {growth(actual, value) or money(actual, '')}"
+        lines.append(line)
+    return lines
+
+
+def record(db, rid, issuer, card, items, decision):
+    """Remember what was measured, so later reports can show what it led to."""
+    with db:
+        db.execute("DELETE FROM card_events WHERE rid=?", (str(rid),))
+        for n, item in enumerate(items):
+            main = next(r for r in item["ratios"] if r["counts"] and r["pct"] == item["pct"])
+            key = FLOW_METRICS.get(item["metric"])
+            value = (card["metrics"].get(key) or {}).get("annual") if key else None
+            db.execute("INSERT INTO card_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (f"{rid}:{n}", str(rid), str(issuer), card["branch"], time.time(), item["what"], item["metric"],
+                        item["pct"], main["label"], value, card["period"], decision))
+
+
+def card_text(db, issuer, card, facts=(), heading=""):
+    """The card itself: background for the model, and the answer to /card."""
+    symbol = SYMBOL[card["currency"]]
+    lines = [heading or f"🗂️ {card['name']}", " · ".join(x for x in (card["branch"], card["sub_branch"]) if x)]
+    if card.get("market_cap"):
+        lines.append(f"שווי שוק: {money(card['market_cap'])}")
+    lines.append(f"דוחות אחרונים: {card['period_text']}")
+    for key, m in card["metrics"].items():
+        if key in FLOWS and m.get("annual") is not None:
+            change = growth(m["current"], m["prior"]) if m.get("prior") is not None else ""
+            period = "ב-12 חודשים" if m["basis"] == "ttm" else "בשנה הקודמת"
+            lines.append(f"• {m['label']} {period}: {money(m['annual'], symbol)}"
+                         + (f" (מתחילת השנה: {change}{' מול אשתקד' if change.endswith('%') else ''})" if change else ""))
+        elif key in STOCKS:
+            lines.append(f"• {m['label']}: {money(m['current'], symbol)}")
+    if card.get("bonds"):
+        lines.append(f'• אג"ח סחיר, שווי שוק: {money(card["bonds"])}')
+    extra, seen = [], set()
+    for fact in facts:
+        if fact.get("page") != "XBRL" and fact.get("metric") not in seen and len(extra) < 6:
+            seen.add(fact.get("metric"))
+            extra.append(f"• {fact['metric']}: {fact['value']} ({fact['period']})"[:160])
+    if extra:
+        lines += ["מדדים מדיווחים קודמים:"] + extra
+    past = history(db, issuer)
+    if past:
+        lines += ["אירועים שנמדדו ומה קרה מאז (השינוי כולל גם גורמים אחרים):"] + ["• " + x for x in past]
+    return "\n".join(x for x in lines if x)
+
+
+def lookup(db, query):
+    """Answer to the owner's /card command."""
+    query = " ".join(query.split())
+    if not query:
+        return "יש לכתוב שם חברה, למשל: /card שטראוס"
+    try:
+        rows = db.execute("SELECT issuer,name FROM company_cards WHERE payload IS NOT NULL AND instr(name,?)>0 "
+                          "ORDER BY name<>?, length(name) LIMIT 11", (query, query)).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    if not rows:
+        return f"אין עדיין כרטיס לחברה בשם {query}."
+    if len(rows) > 1 and rows[0][1] != query:
+        return "נמצאו כמה חברות:\n" + "\n".join("/card " + name for _, name in rows[:10])
+    issuer = rows[0][0]
+    card, facts = load(db, issuer), []
+    try:
+        for (encoded,) in db.execute("SELECT facts FROM company_reports WHERE issuer=? "
+                                     "ORDER BY CAST(id AS INTEGER) DESC LIMIT 20", (issuer,)):
+            facts += json.loads(encoded)
+    except sqlite3.OperationalError:
+        pass
+    updated = datetime.fromtimestamp(card["updated"], timezone.utc)
+    return card_text(db, issuer, card, facts)[:3900] + f"\nעודכן ממאיה: {updated:%d.%m.%Y}"
+
+
+def status(db):
+    total, fresh = db.execute("SELECT COUNT(payload),COALESCE(SUM(updated>?),0) FROM company_cards",
+                              (time.time() - 2 * 86400,)).fetchone()
+    return {"cards": total, "fresh": fresh, "events": db.execute("SELECT COUNT(*) FROM card_events").fetchone()[0]}

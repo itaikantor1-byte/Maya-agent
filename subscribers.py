@@ -6,6 +6,8 @@ import time
 import urllib.request
 import urllib.error
 
+import cards
+
 LOG = logging.getLogger('maya')
 VERSION = 'private-subscriptions-v1'
 
@@ -60,7 +62,9 @@ def handle(db, update, owner):
         if m.get('date', 0) < enabled:
             return  # Never apply historical owner commands at first rollout.
         if command in ('/start', '/help'):
-            reply('ניהול מנויים: /subscribers להצגת הרשימה. לאישור: /approve מספר. לדחייה: /reject מספר. להסרה: /remove מספר.')
+            reply('ניהול מנויים: /subscribers להצגת הרשימה. לאישור: /approve מספר. לדחייה: /reject מספר. להסרה: /remove מספר. כרטיס חברה: /card שם.')
+        elif command == '/card':
+            reply(cards.lookup(db, text[len(words[0]):]))
         elif command == '/subscribers':
             rows = db.execute('SELECT chat,name,status FROM subscribers ORDER BY rowid DESC LIMIT 20').fetchall()
             labels = {'pending':'ממתין לאישור','active':'מאושר','blocked':'חסום','stopped':'הופסק','rejected':'נדחה'}
