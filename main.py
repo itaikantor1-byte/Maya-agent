@@ -317,12 +317,15 @@ def download(url):
                 raise Retryable("document HTTP " + str(r.status_code))
             # Official iXBRL filings can contain megabytes of embedded images.
             # Keep a bounded wire limit and the original parsed-document limit.
-            is_ixbrl = urlsplit(url).path.lower().startswith("/ixbrl/")
+            path = urlsplit(url).path.lower()
+            is_ixbrl = path.startswith("/ixbrl/") or bool(re.search(r"/x\d+\.html?$", path))
             byte_limit = MAX_IXBRL_BYTES if is_ixbrl else MAX_BYTES
             chunks, size = [], 0
             for chunk in r.iter_content(65536):
                 size += len(chunk)
                 if size > byte_limit:
+                    LOG.warning("Document size rejected file=%s stage=wire bytes=%d limit=%d ixbrl=%s",
+                                path.rsplit("/", 1)[-1], size, byte_limit, is_ixbrl)
                     raise DocumentTooLarge("document exceeds byte limit")
                 chunks.append(chunk)
             data = b"".join(chunks)
@@ -330,6 +333,8 @@ def download(url):
             if is_ixbrl:
                 data = re.sub(rb'''(?i)\b(?:src|href)\s*=\s*(["'])data:image/[^"']*\1''', b'src=""', data)
                 if len(data) > MAX_BYTES:
+                    LOG.warning("Document size rejected file=%s stage=after_image_strip bytes=%d limit=%d",
+                                path.rsplit("/", 1)[-1], len(data), MAX_BYTES)
                     raise DocumentTooLarge("document exceeds byte limit")
             if data.startswith(b"%PDF-"):
                 return {"inlineData": {"mimeType": "application/pdf", "data": base64.b64encode(data).decode()}}
@@ -1062,11 +1067,11 @@ def compat_providers():
 
 
 def provider_routes(model, key):
-    """Ordered by quality: Gemini models, configured compatible providers, Mistral, then OpenRouter free."""
+    """Ordered by quality: Gemini models, configured compatible providers, then OpenRouter free."""
     models = [m.strip() for m in (os.getenv("GEMINI_MODELS") or model or "").split(",") if m.strip()]
     routes = [("gemini:" + m, key) for m in models if re.fullmatch(r"[a-zA-Z0-9._-]+", m)]
     routes += [("compat:" + c["name"], c["key"]) for c in compat_providers()]
-    for name, env in (("mistral", "MISTRAL_API_KEY"), ("openrouter", "OPENROUTER_API_KEY")):
+    for name, env in (("openrouter", "OPENROUTER_API_KEY"),):
         credential = os.getenv(env, "").strip()
         if credential:
             routes.append((name, credential))
@@ -1132,7 +1137,11 @@ def route_analysis(state, parts, previous, model, key, priority=0):
     fingerprint = digest(["routing-v2", parts, previous])
     now = time.time()
     waits = []
-    for provider, credential in provider_routes(model, key):
+    routes = provider_routes(model, key)
+    cursor_key = "routing:next:" + fingerprint
+    start = int(state.get(cursor_key) or 0) % max(1, len(routes))
+    ordered = routes[start:] + routes[:start]
+    for provider, credential in ordered:
         resume = max(float(state.get(provider + "_resume") or 0),
                      float(state.get(provider + ":payload:" + fingerprint) or 0))
         if now < resume:
@@ -1196,7 +1205,9 @@ def route_analysis(state, parts, previous, model, key, priority=0):
             LOG.warning("Provider %s deferred category=%s HTTP=%s quota=%s exception=%s reason=%s delay=%.0fs; next route on later dispatch",
                         provider, category, status if status is not None else "none", quota or "-", type(exc).__name__,
                         analysis_failure_reason(exc), max(0, actual_wait))
+            state.set(cursor_key, (routes.index((provider, credential)) + 1) % len(routes))
             raise WorkDeferred(2) from None
+        state.set(cursor_key, 0)
         LOG.info("Analysis validated provider=%s", provider)
         result["provider"] = provider
         return result
@@ -1277,6 +1288,37 @@ def compact_previous(previous):
     return result
 
 
+
+def validate_money_ratios(text):
+    """Reject explicit money / money percentage contradictions; never guess FX or correct source data."""
+    amount = r'(?P<{p}num>\d[\d,]*(?:\.\d+)?)\s*(?P<{p}scale>מיליארד|מיליון|אלפי|אלף)?\s*(?P<{p}ccy>ש[״\"\u0027]?ח|₪|דולר(?:ים)?|\\$|אירו|€)'
+    money = re.compile(amount.format(p=""), re.I)
+    ratio = re.compile(r'(?:מהוו[היםת]*|מהווה|מהווים)\s*(?:כ[־-]?)?\s*(\d+(?:\.\d+)?)\s*%\s*מ')
+    for match in ratio.finditer(text):
+        before = list(money.finditer(text[max(0, match.start()-180):match.start()]))
+        # Require the denominator to be explicitly parenthesized in the same clause.
+        after = text[match.end():match.end()+120]
+        bracket = re.match(r'[^.;%()]{0,75}\(([^()]+)\)', after)
+        denominator = money.search(bracket[1]) if bracket else None
+        if not before or denominator is None:
+            continue
+        numerator = before[-1]
+        def unpack(m):
+            scale = {None: 1, "אלף": 1000, "אלפי": 1000, "מיליון": 1e6, "מיליארד": 1e9}[m["scale"]]
+            c = m["ccy"]
+            currency = "ILS" if c.startswith("ש") or c == "₪" else ("USD" if c.startswith("דולר") or c == "$" else "EUR")
+            return float(m["num"].replace(",", ""))*scale, currency
+        n, nc = unpack(numerator)
+        d, dc = unpack(denominator)
+        if nc != dc:
+            raise ValueError("ratio currency mismatch")
+        if d == 0:
+            raise ValueError("ratio zero denominator")
+        expected, claimed = 100*n/d, float(match[1])
+        if abs(expected-claimed) > max(0.2, abs(expected)*0.05):
+            raise ValueError("ratio arithmetic mismatch")
+
+
 def validate_analysis(a, previous):
     if isinstance(a, dict):
         a.setdefault("sector", "")  # some providers omit it; never reject an analysis for that
@@ -1290,6 +1332,7 @@ def validate_analysis(a, previous):
         raise ValueError("empty material result")
     if a["decision"] == "material" and not hebrew_analysis(a):
         raise ValueError("material analysis must be in Hebrew")
+    validate_money_ratios(a["summary"] + "\n" + a["importance"])
     if sum(len(v) for v in a.values()) > 3600:
         raise ValueError("oversized result")
 
