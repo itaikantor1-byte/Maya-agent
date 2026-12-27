@@ -1241,7 +1241,7 @@ def validate_analysis(a, previous):
 ENERGY_MILESTONE = re.compile(r"סגירה פיננסית|מימון פרויקט|שותף מס|חיבור.{0,20}לרשת|הפעלה מסחרית|הסכם מכירת חשמל|financial clos|project financing|tax equity|grid connect|commercial operation|\bPPA\b", re.I)
 
 DEAL = re.compile(r"מיזוג|רכיש|עסקה|עסקת|הסכם|חוז(?:ה|ים)|התקשרות|מכירת|הזמנה|זכי(?:ה|יה) במכרז|merger|acquisition|contract|agreement", re.I)
-FINANCIAL = re.compile(r"דוח(?:ות)?\s*(?:כספי|רבעו|תקופת|שנתי)|תוצאות(?:יה)?\s+ה?כספיות|financial\s+(?:results|statements)|earnings|quarterly\s+results", re.I)
+FINANCIAL = re.compile(r"דוח(?:ות)?\s*ה?(?:כספי|רבעו|תקופת|שנתי|חצי)|תוצאות(?:יה)?\s+ה?כספיות|financial\s+(?:results|statements)|earnings|quarterly\s+results", re.I)
 
 
 def event_kind(title):
@@ -1548,13 +1548,16 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
     except Exception as exc:
         raise AnalysisFailure("analysis request failed") from exc
     fx = cards.rates(state.db) if card else {}
-    measured = cards.quantify(card, a.pop("impacts", []), filing_text, facts, fx)
+    measured = cards.quantify(card, a.pop("impacts", []), filing_text, facts, fx,
+                              cards.kpis(state.db, card_issuer) if card else None)
     if measured:
         a["quant"] = cards.impact_text(measured, card, fx, cards.rank(state.db, measured, card["branch"], rid))
         LOG.info("Report %s quantified pct=%.1f metrics=%s decision=%s", rid, max(i["pct"] for i in measured),
                  ",".join(i["metric"] for i in measured), a["decision"])
     elif financial_review:
         a["quant"] = cards.results_text(card, official_title)
+    if financial_review and card_issuer:
+        cards.save_kpis(state.db, card_issuer, rid, official_title, a.get("facts"), filing_text)
     # A verified large effect on the company contradicts "not material": ask once more, with the numbers.
     contradiction = (a["decision"] == "not_material" and cards.significant(measured)
                      and not excluded_notice(official_title))

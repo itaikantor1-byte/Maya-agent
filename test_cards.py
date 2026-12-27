@@ -145,6 +145,37 @@ class CardTests(unittest.TestCase):
                               "פרויקט בהספק של כ-376 MW", facts, FX)[0]
         self.assertAlmostEqual(item["pct"], 18.8, places=1)
 
+    def test_report_period_from_title(self):
+        for title, period in (("דוח רבעון 2 לשנת 2026 - דוח iXBRL", "2026-06"), ("דוח חצי שנתי לשנת 2026", "2026-06"),
+                              ("עדכון הדוח החציוני של החברה ליום 30.6.26", "2026-06"), ("דוח תקופתי ושנתי לשנת 2025", "2025-12"),
+                              ("זימון אסיפה", ""), (None, "")):
+            self.assertEqual(cards.report_period(title), period)
+
+    def test_revaluation_gains_do_not_distort_expenses(self):
+        def bases(gross, operating, branch=""):
+            card = cards.build(financials([field("600", "הכנסות", "100000", "90000", "120000"), field("620", "רווח גולמי", gross, "50000", "70000"),
+                                           field("635", "רווח תפעולי", operating, "30000", "40000")]), {"branch": branch})
+            return card["metrics"], cards.baselines(card, [], FX)["expenses"]
+        metrics, base = bases("60000", "95000")
+        self.assertNotIn("expenses", metrics)
+        self.assertEqual(base, (50e6, "מעלות המכר ב-12 חודשים"))
+        self.assertNotIn("expenses", bases("60000", "35000", 'נדל"ן ובינוי')[0])
+        self.assertEqual(bases("60000", "35000")[1], (85e6, "מההוצאות התפעוליות ב-12 חודשים"))
+        insurer = cards.build(financials([field("635", "הכנסות מדמי ניהול", "1", "1", "1"), field("636", "הוצאות תפעוליות אחרות", "15", "13", "18")]), {})
+        self.assertEqual(insurer["metrics"]["expenses"]["annual"], 20000)
+
+    def test_half_year_reports_are_financial_reports(self):
+        for title in ("דוח חצי שנתי לשנת 2026", "עדכון הדוח החציוני של החברה ליום 30.6.26", "דוח רבעון 2 לשנת 2026"):
+            self.assertEqual(main.event_kind(title), "financial")
+
+    def test_cost_is_measured_against_expenses(self):
+        item = self.one('עלות שנתית של 65 מיליון ש"ח', metric="expense", amount="65", amount_high="", timing="annual", direction="negative")
+        annual = (7823 - 837) + (5722 - 1026) - (5816 - 617)
+        self.assertEqual([r["base"] for r in item["ratios"]], ["expenses", "operating"])
+        self.assertAlmostEqual(item["ratios"][0]["pct"], 65 / annual * 100, places=1)
+        bank = cards.build(financials([field("1250", "הוצאות תפעוליות ואחרות", "4758000", "4950000", "6648000")]), {})
+        self.assertEqual(bank["metrics"]["expenses"]["annual"], 6_456_000_000)
+
     def test_token_amount_is_dropped_and_cash_falls_back_to_assets(self):
         text = 'תמורה של 1 מיליון ש"ח, רווח של 640 מיליון ש"ח, תקבול של 100 מיליון ש"ח'
         items = cards.quantify(self.card, [impact(metric="deal_value", amount="1", amount_high=""), impact(amount="640", amount_high="")], text, [], FX)
@@ -193,7 +224,59 @@ class StoreTests(unittest.TestCase):
             for _ in range(5):
                 cards.refresh_one(self.state)
         self.assertEqual(api.call_count, 4)
-        self.assertEqual(cards.status(self.state.db), {"cards": 2, "fresh": 2, "events": 0})
+        self.assertEqual(cards.status(self.state.db), {"cards": 2, "fresh": 2, "events": 0, "reports": 6, "kpis": 0})
+
+    def test_old_format_card_is_rebuilt_and_every_report_period_is_kept(self):
+        self.save(card={k: v for k, v in self.card.items() if k != "v"})
+        with patch.object(cards, "_json", side_effect=lambda u: FOOD if "financials" in u else DETAILS):
+            self.assertEqual(cards.ensure(self.state.db, "746")["v"], cards.FORMAT)
+        rows = {p: json.loads(v) for p, v in self.state.db.execute("SELECT period,payload FROM card_reports")}
+        self.assertEqual(sorted(rows), ["2025-09", "2025-12", "2026-09"])
+        self.assertEqual(rows["2026-09"]["expenses"], (5722000 - 1026000) * 1000)
+        self.assertEqual(rows["2025-12"]["assets"], 8_816_000_000)
+        # The 2025 report's own figures are not replaced by next year's comparatives.
+        with self.state.db:
+            self.state.db.execute("UPDATE card_reports SET payload='{}' WHERE period='2025-09'")
+        with patch.object(cards, "_json", side_effect=lambda u: FOOD if "financials" in u else DETAILS):
+            cards.ensure(self.state.db, "746", 0)
+        self.assertEqual(self.state.db.execute("SELECT payload FROM card_reports WHERE period='2025-09'").fetchone()[0], "{}")
+        self.assertIn("09.2026: הכנסות 5.72 מיליארד ₪, הוצאות 4.7 מיליארד ₪", cards.lookup(self.state.db, "שטראוס"))
+
+    KPI_TEXT = ('ליום 30.6.2026 צבר ההזמנות של הקבוצה 2,400 מיליון ש"ח (31.12.2025: 2,100 מיליון ש"ח). '
+                'הצבר הבשל כולל 6,100 MW. הספק מחובר 2,000 MW')
+
+    def fact(self, **changes):
+        return {"metric": "צבר הזמנות", "value": '2,400 מיליון ש"ח', "period": "30.6.2026", "scope": "מאוחד", "source": "d", "page": "3", **changes}
+
+    def test_half_year_report_saves_backlog_and_later_filing_is_a_share_of_it(self):
+        saved = cards.save_kpis(self.state.db, "746", "7", "דוח חצי שנתי לשנת 2026", [
+            self.fact(value='2,100 מיליון ש"ח', period="31.12.2025"), self.fact(),
+            self.fact(metric="צבר בשל", value="6,100 MW"), self.fact(metric="הספק מחובר", value="2,000 MW")], self.KPI_TEXT)
+        self.assertEqual(saved, ["backlog", "mature", "mw"])
+        kept = cards.kpis(self.state.db, "746")
+        self.assertEqual({k: (v["value"], v["period"]) for k, v in kept.items()},
+                         {"backlog": (2.4e9, "2026-06"), "mature_mw": (6100, "2026-06"), "mw": (2000, "2026-06")})
+        order = cards.quantify(self.card, [impact(metric="backlog", amount="240", amount_high="")], '240 מיליון ש"ח', [], FX, kept)[0]
+        self.assertEqual((order["pct"], order["ratios"][0]["label"]), (10, "מצבר ההזמנות (06.2026)"))
+        plant = cards.quantify(self.card, [impact(metric="capacity_mw", amount="610", amount_high="", currency="", scale="one")],
+                               "פרויקט של 610 MW", [], FX, kept)[0]
+        self.assertEqual([(r["base"], r["pct"]) for r in plant["ratios"]], [("mw", 30.5), ("mature_mw", 10)])
+        self.assertIn("צבר בשל: 6,100 MW (06.2026)", cards.card_text(self.state.db, "746", self.card))
+
+    def test_doubtful_kpis_are_not_saved(self):
+        def save(title="דוח רבעון 2 לשנת 2026", **changes):
+            return cards.save_kpis(self.state.db, "746", "7", title, [self.fact(**changes)], self.KPI_TEXT)
+        for changes in ({"value": '2,500 מיליון ש"ח'}, {"value": "2,400 מיליון דולר"}, {"period": "31.12.2025"}, {"period": "תחזית 2026"},
+                        {"scope": 'מגזר ארה"ב'}, {"metric": "צבר בשל", "value": "6,100 MWh"}, {"title": "עסקה"},
+                        {"metric": "EBITDA"}, {"period": "31.12.2026"}):
+            self.assertEqual(save(**changes), [], changes)
+        self.assertEqual(save(), ["backlog"])
+
+    def test_newer_report_wins(self):
+        for title, value in (("דוח רבעון 2 לשנת 2026", "2,400"), ("דוח תקופתי ושנתי לשנת 2025", "2,100")):
+            when = "30.6.2026" if "2026" in title else "31.12.2025"
+            cards.save_kpis(self.state.db, "746", "7", title, [self.fact(value=value + ' מיליון ש"ח', period=when)], self.KPI_TEXT)
+        self.assertEqual(cards.kpis(self.state.db, "746")["backlog"]["value"], 2.4e9)
 
     def test_exchange_rates_are_cached_and_expire(self):
         answer = {"exchangeRates": [{"key": k, "currentExchangeRate": v, "unit": 1, "lastUpdate": "2026-12-24T13:21:06Z"}
@@ -273,6 +356,19 @@ class EvaluateTests(unittest.TestCase):
         self.assertIn("80% מהרווח הנקי ב-12 חודשים", text)
         self.assertNotIn("impacts", a)
         self.assertEqual(self.state.db.execute("SELECT rid,metric,decision FROM card_events").fetchall(), [("5", "net_profit", "material")])
+
+    def test_periodic_report_saves_its_backlog(self):
+        self.answer.update(title="דוח רבעון 3 לשנת 2026", impacts=[], facts=[
+            {"metric": "צבר הזמנות", "value": '900 מיליון ש"ח', "period": "30.9.2026", "scope": "מאוחד", "source": "d", "page": "2"}],
+            economic_assessment="שינוי: גידול בצבר; מנגנון: הזמנות חדשות; היקף: 900 מיליון; תנאים: אין תנאים מיוחדים")
+        def collect(url, context):
+            context.update(issuer="746", issuer_name="שטראוס גרופ", title="דוח רבעון 3 לשנת 2026", published="2026-11-24")
+            return ["d"], [{"text": "מקור: d"}, {"text": 'צבר ההזמנות ליום 30.9.2026 הוא 900 מיליון ש"ח'}]
+        with patch.object(main, "collect_documents", side_effect=collect), \
+                patch.object(cards, "_json", side_effect=lambda u: FOOD if "financials" in u else DETAILS), \
+                patch.object(main, "analyze_with_backup", side_effect=lambda *a: json.loads(json.dumps(self.answer))):
+            main.evaluate(self.state, "5", "u", "m", "k")
+        self.assertEqual(cards.kpis(self.state.db, "746")["backlog"]["value"], 9e8)
 
     def test_percentages_never_push_an_alert_over_the_telegram_limit(self):
         a = self.evaluate()
