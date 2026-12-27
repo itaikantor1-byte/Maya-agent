@@ -313,12 +313,15 @@ def download(url):
                 raise Retryable("document HTTP " + str(r.status_code))
             # Official iXBRL filings can contain megabytes of embedded images.
             # Keep a bounded wire limit and the original parsed-document limit.
-            is_ixbrl = urlsplit(url).path.lower().startswith("/ixbrl/")
+            path = urlsplit(url).path.lower()
+            is_ixbrl = path.startswith("/ixbrl/") or bool(re.search(r"/x\d+\.html?$", path))
             byte_limit = MAX_IXBRL_BYTES if is_ixbrl else MAX_BYTES
             chunks, size = [], 0
             for chunk in r.iter_content(65536):
                 size += len(chunk)
                 if size > byte_limit:
+                    LOG.warning("Document size rejected file=%s stage=wire bytes=%d limit=%d ixbrl=%s",
+                                path.rsplit("/", 1)[-1], size, byte_limit, is_ixbrl)
                     raise Retryable("document exceeds byte limit")
                 chunks.append(chunk)
             data = b"".join(chunks)
@@ -326,6 +329,8 @@ def download(url):
             if is_ixbrl:
                 data = re.sub(rb'''(?i)\b(?:src|href)\s*=\s*(["'])data:image/[^"']*\1''', b'src=""', data)
                 if len(data) > MAX_BYTES:
+                    LOG.warning("Document size rejected file=%s stage=after_image_strip bytes=%d limit=%d",
+                                path.rsplit("/", 1)[-1], len(data), MAX_BYTES)
                     raise Retryable("document exceeds byte limit")
             if data.startswith(b"%PDF-"):
                 return {"inlineData": {"mimeType": "application/pdf", "data": base64.b64encode(data).decode()}}
@@ -1253,6 +1258,37 @@ def compact_previous(previous):
     return result
 
 
+
+def validate_money_ratios(text):
+    """Reject explicit money / money percentage contradictions; never guess FX or correct source data."""
+    amount = r'(?P<{p}num>\d[\d,]*(?:\.\d+)?)\s*(?P<{p}scale>מיליארד|מיליון|אלפי|אלף)?\s*(?P<{p}ccy>ש[״\"\u0027]?ח|₪|דולר(?:ים)?|\\$|אירו|€)'
+    money = re.compile(amount.format(p=""), re.I)
+    ratio = re.compile(r'(?:מהוו[היםת]*|מהווה|מהווים)\s*(?:כ[־-]?)?\s*(\d+(?:\.\d+)?)\s*%\s*מ')
+    for match in ratio.finditer(text):
+        before = list(money.finditer(text[max(0, match.start()-180):match.start()]))
+        # Require the denominator to be explicitly parenthesized in the same clause.
+        after = text[match.end():match.end()+120]
+        bracket = re.match(r'[^.;%()]{0,75}\(([^()]+)\)', after)
+        denominator = money.search(bracket[1]) if bracket else None
+        if not before or denominator is None:
+            continue
+        numerator = before[-1]
+        def unpack(m):
+            scale = {None: 1, "אלף": 1000, "אלפי": 1000, "מיליון": 1e6, "מיליארד": 1e9}[m["scale"]]
+            c = m["ccy"]
+            currency = "ILS" if c.startswith("ש") or c == "₪" else ("USD" if c.startswith("דולר") or c == "$" else "EUR")
+            return float(m["num"].replace(",", ""))*scale, currency
+        n, nc = unpack(numerator)
+        d, dc = unpack(denominator)
+        if nc != dc:
+            raise ValueError("ratio currency mismatch")
+        if d == 0:
+            raise ValueError("ratio zero denominator")
+        expected, claimed = 100*n/d, float(match[1])
+        if abs(expected-claimed) > max(0.2, abs(expected)*0.05):
+            raise ValueError("ratio arithmetic mismatch")
+
+
 def validate_analysis(a, previous):
     if isinstance(a, dict):
         a.setdefault("sector", "")  # some providers omit it; never reject an analysis for that
@@ -1266,6 +1302,7 @@ def validate_analysis(a, previous):
         raise ValueError("empty material result")
     if a["decision"] == "material" and not hebrew_analysis(a):
         raise ValueError("material analysis must be in Hebrew")
+    validate_money_ratios(a["summary"] + "\n" + a["importance"])
     if sum(len(v) for v in a.values()) > 3600:
         raise ValueError("oversized result")
 
