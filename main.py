@@ -1102,7 +1102,11 @@ def route_analysis(state, parts, previous, model, key, priority=0):
     fingerprint = digest(["routing-v2", parts, previous])
     now = time.time()
     waits = []
-    for provider, credential in provider_routes(model, key):
+    routes = provider_routes(model, key)
+    cursor_key = "routing:next:" + fingerprint
+    start = int(state.get(cursor_key) or 0) % max(1, len(routes))
+    ordered = routes[start:] + routes[:start]
+    for provider, credential in ordered:
         resume = max(float(state.get(provider + "_resume") or 0),
                      float(state.get(provider + ":payload:" + fingerprint) or 0))
         if now < resume:
@@ -1166,7 +1170,9 @@ def route_analysis(state, parts, previous, model, key, priority=0):
             LOG.warning("Provider %s deferred category=%s HTTP=%s quota=%s exception=%s reason=%s delay=%.0fs; next route on later dispatch",
                         provider, category, status if status is not None else "none", quota or "-", type(exc).__name__,
                         analysis_failure_reason(exc), max(0, actual_wait))
+            state.set(cursor_key, (routes.index((provider, credential)) + 1) % len(routes))
             raise WorkDeferred(2) from None
+        state.set(cursor_key, 0)
         LOG.info("Analysis validated provider=%s", provider)
         result["provider"] = provider
         return result
