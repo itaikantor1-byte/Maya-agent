@@ -461,6 +461,32 @@ def api_documents(url, context=None):
     return urls
 
 
+MAYA_LIST = "https://maya.tase.co.il/api/v1/reports/companies"
+
+
+def maya_list_probe():
+    """Read-only check whether this server may read Maya's latest-reports list; logs the outcome only."""
+    try:
+        r = requests.post(MAYA_LIST, timeout=(10, 20), allow_redirects=False, json={"pageNumber": 1},
+                          headers={"Accept": "application/json", "Content-Type": "application/json"})
+    except requests.RequestException as exc:
+        LOG.warning("Maya list probe failed error=%s", type(exc).__name__)
+        return {"ok": False, "error": type(exc).__name__}
+    kind = r.headers.get("Content-Type", "")
+    result = {"ok": False, "status": r.status_code, "content_type": kind.split(";")[0]}
+    if r.status_code == 200 and "json" in kind:
+        try:
+            rows = r.json()
+        except ValueError:
+            rows = None
+        if isinstance(rows, list) and rows:
+            newest = rows[0]
+            result.update(ok=True, count=len(rows), newest_id=newest.get("id"),
+                          newest_published=newest.get("publishDate"))
+    LOG.info("Maya list probe %s", json.dumps(result, ensure_ascii=False))
+    return result
+
+
 HEAVY_RESOURCES = {"image", "font", "media"}
 
 
@@ -2190,6 +2216,7 @@ def main():
             state.db.execute("UPDATE jobs SET status='pending',analysis=NULL,attempts=0,due=0 WHERE id='1781122' AND status!='skipped_cutoff' AND NOT EXISTS (SELECT 1 FROM outbox WHERE id='1781122')")
             state.db.execute("INSERT INTO meta VALUES ('insurance_rule_1781122','1')")
     send_test_message(state, os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"])
+    maya_list_probe()
     skip_old_reports(state)
     with state.db:
         state.db.execute("DELETE FROM document_cache WHERE id IN (SELECT id FROM jobs WHERE status!='pending')")
