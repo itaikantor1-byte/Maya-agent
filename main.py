@@ -1032,11 +1032,11 @@ def compat_providers():
 
 
 def provider_routes(model, key):
-    """Ordered by quality: Gemini models, configured compatible providers, Mistral, then OpenRouter free."""
+    """Ordered by quality: Gemini models, configured compatible providers, then OpenRouter free."""
     models = [m.strip() for m in (os.getenv("GEMINI_MODELS") or model or "").split(",") if m.strip()]
     routes = [("gemini:" + m, key) for m in models if re.fullmatch(r"[a-zA-Z0-9._-]+", m)]
     routes += [("compat:" + c["name"], c["key"]) for c in compat_providers()]
-    for name, env in (("mistral", "MISTRAL_API_KEY"), ("openrouter", "OPENROUTER_API_KEY")):
+    for name, env in (("openrouter", "OPENROUTER_API_KEY"),):
         credential = os.getenv(env, "").strip()
         if credential:
             routes.append((name, credential))
