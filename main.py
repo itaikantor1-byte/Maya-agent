@@ -1842,6 +1842,29 @@ def deliver(state, token, chat):
 
 
 
+def send_test_message(state, token, chat):
+    """Send TELEGRAM_TEST_MESSAGE once per distinct text; set the env var to trigger, a new text to resend."""
+    text = os.getenv("TELEGRAM_TEST_MESSAGE", "").strip()
+    if not text:
+        return None
+    digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+    if state.get("telegram_test_sent") == digest:
+        return "already_sent"
+    body = "🧪 הודעת בדיקה מהבוט — לא דיווח\n\n" + text[:3500]
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", timeout=(10, 30),
+                          json={"chat_id": chat, "text": body, "link_preview_options": {"is_disabled": True}})
+        ok = r.status_code == 200 and r.json().get("ok") is True
+    except (requests.RequestException, ValueError):
+        ok = False
+    if ok:
+        state.set("telegram_test_sent", digest)
+        LOG.info("Telegram test message delivered")
+        return "sent"
+    LOG.warning("Telegram test message failed")
+    return "failed"
+
+
 def health(state, window=86400):
     """Pipeline health for the last window: queue, decisions, latency, delivery, provider cooldowns."""
     now = time.time()
@@ -2166,6 +2189,7 @@ def main():
         if not state.get("insurance_rule_1781122"):
             state.db.execute("UPDATE jobs SET status='pending',analysis=NULL,attempts=0,due=0 WHERE id='1781122' AND status!='skipped_cutoff' AND NOT EXISTS (SELECT 1 FROM outbox WHERE id='1781122')")
             state.db.execute("INSERT INTO meta VALUES ('insurance_rule_1781122','1')")
+    send_test_message(state, os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"])
     skip_old_reports(state)
     with state.db:
         state.db.execute("DELETE FROM document_cache WHERE id IN (SELECT id FROM jobs WHERE status!='pending')")
