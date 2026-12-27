@@ -755,10 +755,14 @@ def evidence_context(db, issuer):
         for fact in facts if isinstance(facts, list) else []:
             if not isinstance(fact, dict):
                 continue
-            fields = {k: str(fact.get(k) or "").strip() for k in
+            fields = {k: str(fact[k] if fact.get(k) is not None else "").strip() for k in
                       ("metric", "value", "period", "scope", "source", "page")}
-            url = urlsplit(fields["source"])
-            if url.scheme != "https" or url.hostname not in ("maya.tase.co.il", "mayafiles.tase.co.il"):
+            try:
+                url = urlsplit(fields["source"])
+                official = url.scheme == "https" and url.hostname in ("maya.tase.co.il", "mayafiles.tase.co.il")
+            except ValueError:
+                official = False
+            if not official:
                 continue
             if not all(fields[k] for k in ("metric", "value", "period", "scope", "page")):
                 continue
