@@ -301,6 +301,10 @@ def document_failure_reason(exc):
     return "http_" + match.group(1) if match else fixed.get(reason, "unspecified")
 
 
+class DocumentTooLarge(Retryable):
+    """One attachment is over the byte limit; the rest of the report can still be read."""
+
+
 def download(url):
     for _ in range(5):
         if not document_url(url):
@@ -319,14 +323,14 @@ def download(url):
             for chunk in r.iter_content(65536):
                 size += len(chunk)
                 if size > byte_limit:
-                    raise Retryable("document exceeds byte limit")
+                    raise DocumentTooLarge("document exceeds byte limit")
                 chunks.append(chunk)
             data = b"".join(chunks)
             del chunks
             if is_ixbrl:
                 data = re.sub(rb'''(?i)\b(?:src|href)\s*=\s*(["'])data:image/[^"']*\1''', b'src=""', data)
                 if len(data) > MAX_BYTES:
-                    raise Retryable("document exceeds byte limit")
+                    raise DocumentTooLarge("document exceeds byte limit")
             if data.startswith(b"%PDF-"):
                 return {"inlineData": {"mimeType": "application/pdf", "data": base64.b64encode(data).decode()}}
             if urlsplit(url).path.lower().endswith(".pdf"):
@@ -538,6 +542,15 @@ def browser_documents(url, context=None):
     return urls
 
 
+def analysis_budget(context=None):
+    """Characters of document text sent to the AI: more for financial reports, whose sector KPIs sit deep in the PDF."""
+    base = int(os.getenv("ANALYSIS_MAX_CHARS", "60000"))
+    title = str((context or {}).get("title") or "")
+    if FINANCIAL.search(title):
+        return max(base, int(os.getenv("FINANCIAL_MAX_CHARS", "150000")))
+    return base
+
+
 def collect_documents(url, context=None):
     if not report_id(url):
         raise Retryable("invalid report URL")
@@ -554,9 +567,16 @@ def collect_documents(url, context=None):
         raise Retryable("no original documents")
     parts = []
     total = 0
+    skipped = []
     for doc in sorted(urls):
         try:
             part = download(doc)
+        except DocumentTooLarge:
+            # One huge annex must not block the whole filing; the AI is told it was not read.
+            name = urlsplit(doc).path.rsplit("/", 1)[-1]
+            skipped.append(name if re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) else "redacted")
+            LOG.warning("Report %s document_skipped file=%s reason=byte_limit", report_id(url), skipped[-1])
+            continue
         except Exception as exc:
             # Log only a validated official filename, never a URL/query or exception text.
             name = urlsplit(doc).path.rsplit("/", 1)[-1]
@@ -564,15 +584,25 @@ def collect_documents(url, context=None):
             LOG.warning("Report %s document_failed file=%s reason=%s exception=%s",
                         report_id(url), safe_name, document_failure_reason(exc), type(exc).__name__)
             raise
-        total += len(json.dumps(part))
-        if total > 18 * 1024 * 1024:
-            raise Retryable("combined document limit")
+        size = len(json.dumps(part))
+        if total + size > 18 * 1024 * 1024:
+            name = urlsplit(doc).path.rsplit("/", 1)[-1]
+            skipped.append(name if re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) else "redacted")
+            LOG.warning("Report %s document_skipped file=%s reason=combined_limit", report_id(url), skipped[-1])
+            continue
+        total += size
         parts.extend([{"text": "מקור: " + doc}, part])
+    if not parts:
+        raise Retryable("combined document limit" if skipped else "no original documents")
     if context is not None:
         context["economic_evidence"] = economics.excerpts(parts, extract.pdf_pages)
-    compact, note = extract.compact_parts(parts, int(os.getenv("ANALYSIS_MAX_CHARS", "60000")))
+    compact, note = extract.compact_parts(parts, analysis_budget(context))
     LOG.info("Report %s compacted chars_before=%d chars_after=%d", report_id(url), total,
              len(json.dumps(compact)))
+    if skipped:
+        note = (note + " " if note else "") + (
+            f"הערה: {len(skipped)} מסמכים מצורפים גדולים מדי ולא נקראו ({', '.join(skipped)}). "
+            "אם נתון חסר ייתכן שהוא בהם: כתוב שלא נבדק ואל תסיק שאינו קיים.")
     if note:
         compact.insert(0, {"text": note})
     if context is not None and context.get("xbrl_url"):
@@ -1483,7 +1513,7 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
         docs, parts, context = saved_docs['docs'], saved_docs['parts'], saved_docs['context']
         if not saved_docs.get("compacted") and any("inlineData" in p for p in parts) and len(cached_docs[0]) > 300000:
             # Documents cached before compaction existed: compact once and keep the small version.
-            parts, note = extract.compact_parts(parts, int(os.getenv("ANALYSIS_MAX_CHARS", "60000")))
+            parts, note = extract.compact_parts(parts, analysis_budget(context))
             if note:
                 parts.insert(0, {"text": note})
             with state.db:
