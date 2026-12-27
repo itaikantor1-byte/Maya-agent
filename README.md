@@ -33,6 +33,8 @@ Every company has a card (`cards.py`) with its latest official figures: revenue,
 - The model points at the new amounts in the filing (`impacts`). The code checks that the amount, its scale and its currency are written in the document, then computes the percentage of the matching line (for example a one-time gain against 12 months of net profit). Anything that cannot be verified is dropped, and the alert goes out without it.
 - Strength: under 1% negligible, 1–5% low, 5–10% medium, 10–25% high, above 25% very high.
 - A verified effect of 10% or more that the model called not material gets one more analysis with the numbers.
+- Every quarterly, half-year and annual report is kept per company (`card_reports`): revenue, cost of sales, expenses, profit, cash flow and balance sheet, from the start of that year. The first refresh also stores the two comparison periods Maya returns.
+- Order backlog, mature portfolio (צבר בשל), connected MW and full-year EBITDA are not in Maya's structured data. They are taken from the periodic report itself and saved (`card_kpis`) only when the number and unit are found in the report's text and the date matches. They then serve as the base for percentages in later filings.
 - Measured events are kept. Once a later report is out, the card shows how the same line has moved since, and the model sees it next time. The change includes other causes too.
 - The owner can send `/card <company>` to see a card.
 
