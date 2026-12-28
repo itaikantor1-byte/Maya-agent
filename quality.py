@@ -1,0 +1,339 @@
+"""Source-backed company memory and publication checks. No network, model calls or delivery.
+
+The checks establish traceability, not truth or investment accuracy. Missing evidence
+is never interpreted as zero or as proof of immateriality.
+"""
+import json
+import re
+import time
+from decimal import Decimal, InvalidOperation
+from urllib.parse import urlsplit
+
+VERSION = "company-quality-v1"
+FACT_FIELDS = ("metric", "value", "period", "scope", "source", "page", "quote")
+EVENT_FIELDS = ("name", "stage", "previous_report", "source", "page", "quote")
+STAGES = {
+    "announced": ("הוכרז", r"הודיע|הודעה|מזכר הבנות|משא ומתן"),
+    "signed": ("נחתם", r"נחתם|חתמה|התקשרה|חתימת"),
+    "financed": ("הושלם מימון", r"הושלמה הסגירה הפיננסית|הושלם המימון|סגירה פיננסית הושלמה"),
+    "completed": ("הושלם", r"הושלמה|הושלם|השלימה|השלימו"),
+    "operating": ("החל לפעול", r"הפעלה מסחרית|החל לפעול|החלה לפעול|החלה ההפעלה"),
+    "cancelled": ("בוטל", r"בוטל|ביטלה|ביטול ההסכם"),
+    "delayed": ("נדחה", r"נדחה|עיכוב|דחיית"),
+}
+POLICY = '''
+בקרת איכות וקשר לחברה:
+ב-facts כלול עד 20 עובדות מספריות מרכזיות מהמקור הנוכחי, לרבות נתוני השוואה, ועוד 3–5 מדדים ענפיים אם פורסמו. לכל עובדה השדות metric,value,period,scope,source,page,quote. quote הוא קטע קצר ומדויק מהמקור (עד 500 תווים), לא הסבר שלך. page הוא מספר עמוד PDF לפי הסימון בקלט, או HTML במסמך HTML. יש לשמר את כותרות הטבלה הקובעות יחידות ותקופה. אל תמציא ציטוט. שמור נתונים של מגזר/פרויקט בנפרד מהמאוחד. תחזית תסומן בשם המדד ובתקופת יעד.
+כל סכום, שיעור והספק מרכזיים בתקציר ובנימוק חייבים להיתמך בעובדה מצוטטת או בנתון הבסיס הרשמי שסופק. אל תחשב אחוזי גודל או צמיחה בטקסט: הקוד מחשב השוואות כאשר יש בסיס עקבי. אחוז שפורסם במקור מותר עם עובדה מצוטטת. אין להמיר מטבע בטקסט או להשתמש בנתון היסטורי כאילו הוא חדש. נתון שלא ניתן לאמת יושמט מהקביעה ויצוין כחסר אם דרוש להבנתה.
+importance של התראה מהותית יכיל ארבעה חלקים קצרים עם התוויות: חדש: מה נוסף לעומת המידע הקודם; ביחס לחברה: מדד ההשוואה הרלוונטי או החסר; השפעה: מנגנון אפשרי על פעילות/רווח/תזרים והטווח בזמן; תנאים: מה טרם הושלם והסיכון העיקרי. אלו עובדות ומסקנות ציבוריות עם אסמכתאות, לא תהליך חשיבה. אין להסתפק ב"עסקה משמעותית" או בכותרת. אין להסיק מהותיות מסף אחוזים אוניברסלי.
+הסכם פיתוח משותף או מוצר/טכנולוגיה חדשים מחייבים בחינה של התועלת האסטרטגית והקשר לפעילות החברה, גם כאשר ההזמנה הראשונית קטנה. לפני פסילה סכם ב-economic_assessment ראיות ומסקנה בארבעת הסעיפים שינוי, מנגנון, היקף ותנאים, לרבות פוטנציאל מסחור ומה שלא הוכח. אין להפוך כל הסכם פיתוח למהותי אוטומטית. אל תקזז הכנסה מהזמנה מול השקעה חוזרת או מו"פ כדי לקבוע שרווח או תזרים נוטרלו: סכומים שווים אינם מוכיחים עלות, טיפול חשבונאי או מועדי תשלום זהים. הפרד הזמנה, הכנסה שתוכר, רווח, השקעה ותזרים ואת התקופות של כל אחד.
+למעקב עסקאות/פרויקטים ניתן להוסיף event עם name (שם הנכס/פרויקט הייחודי כפי שמופיע במקור), stage (announced/signed/financed/completed/operating/cancelled/delayed), previous_report (מזהה מהמעקב שסופק או ריק), source,page,quote. כל השדות מחרוזות. מלא רק אם המקור מאמת את השלב שכבר הושג. צפוי להסתיים אינו הושלם. אל תחבר פרויקטים לפי דמיון בלבד. מעקב היסטורי אינו הוכחה שהודעה נמסרה; רק רשימת ההתראות שנמסרו מאפשרת duplicate. שלב חדש יכול להיות מידע חדש גם כשהעסקה מוכרת.
+'''
+
+
+def normalized(text):
+    text = re.sub(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", str(text or ""))
+    return " ".join(text.replace("״", '"').replace("׳", "'").replace("־", "-").replace("−", "-").split())
+
+
+def official(url):
+    try:
+        u = urlsplit(url)
+        return (u.scheme == "https" and u.hostname == "mayafiles.tase.co.il"
+                and not u.username and not u.password and not u.query and u.port in (None, 443)
+                and u.path.lower().endswith((".pdf", ".htm", ".html")))
+    except (ValueError, TypeError):
+        return False
+
+
+def pages(parts):
+    """Index only source-tagged text, called before historical/model instructions are added."""
+    result, source = {}, ""
+    for part in parts:
+        body = part.get("text", "")
+        if body.startswith("מקור: "):
+            source = body[6:].strip()
+        elif body and official(source):
+            match = re.match(r"עמוד (\d+)\s*\n", body)
+            page = match[1] if match else ("HTML" if not source.lower().endswith(".pdf") else "1")
+            result.setdefault((source, page), "")
+            result[source, page] += "\n" + body[match.end():] if match else "\n" + body
+    return result
+
+
+NUMBER = r"-?\d[\d,]*(?:\.\d+)?"
+SCALE = {"": Decimal(1), "אלף": Decimal(1000), "אלפי": Decimal(1000), "מיליון": Decimal(10**6),
+         "מיליוני": Decimal(10**6), "מיליארד": Decimal(10**9), "thousand": Decimal(1000),
+         "million": Decimal(10**6), "billion": Decimal(10**9)}
+AMOUNT = re.compile(r"(?<![\d.])(" + NUMBER + r")\s*(אלפי|אלף|מיליוני|מיליון|מיליארד|thousand|million|billion)?\s*"
+                    r"(ש[\"']?ח|₪|שקלים|דולר(?:ים)?|\$|USD|ILS|אירו|יורו|€|EUR|GBP|£|MW[h]?|GW[h]?|%|מניות|דירות)(?![A-Za-z])", re.I)
+ALIASES = {"שח": "ILS", 'ש"ח': "ILS", "ש'ח": "ILS", "₪": "ILS", "שקלים": "ILS", "דולר": "USD",
+           "דולרים": "USD", "$": "USD", "אירו": "EUR", "יורו": "EUR", "€": "EUR", "£": "GBP"}
+
+
+def quantities(text):
+    found = []
+    for m in AMOUNT.finditer(normalized(text)):
+        try:
+            scale = SCALE[m[2].lower() if m[2] else ""]
+            value = Decimal(m[1].replace(",", "")) * scale
+            unit = ALIASES.get(m[3], m[3].upper())
+            if unit in ("GW", "GWH"):
+                value, scale, unit = value * 1000, scale * 1000, unit.replace("G", "M", 1)
+            # Half of the last displayed digit is an explicit rounding interval.
+            digits = len(m[1].split(".")[1]) if "." in m[1] else 0
+            found.append((value, unit, scale * Decimal(10) ** -digits / 2))
+        except (InvalidOperation, KeyError):
+            continue
+    return found
+
+
+def contains_quantity(wanted, available, exact=False):
+    value, unit, rounding = wanted
+    return any(unit == u and abs(value - v) <= (0 if exact else rounding) for v, u, _ in available)
+
+
+def cited_page(fact, index):
+    source, page, quote = (str(fact.get(k) or "").strip() for k in ("source", "page", "quote"))
+    text = index.get((source, page), "")
+    return text if len(normalized(quote)) >= 8 and normalized(quote) in normalized(text) else ""
+
+
+def verify_facts(facts, index):
+    """Keep exact source/page/quote-backed values. A URL alone is not evidence."""
+    accepted = []
+    for raw in facts if isinstance(facts, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        f = {k: str(raw.get(k) if raw.get(k) is not None else "").strip() for k in FACT_FIELDS}
+        if any(not f[k] or len(f[k]) > (500 if k == "quote" else 350) for k in FACT_FIELDS):
+            continue
+        page = cited_page(f, index)
+        if not page:
+            continue
+        words = normalized(f["metric"]).split()
+        metric_pattern = r"\s+".join("ה?" + re.escape(w) for w in words)
+        if not re.search(metric_pattern, normalized(f["quote"]), re.I):
+            continue
+        values = quantities(f["value"])
+        # The source excerpt must itself carry the amount and unit. Header-only
+        # table units need an exact excerpt that includes the header, not a guessed currency.
+        if not values or not all(contains_quantity(v, quantities(f["quote"]), exact=True) for v in values):
+            continue
+        period_numbers = re.findall(r"\d+", f["period"])
+        if not period_numbers or any(not re.search(r"(?<!\d)0*" + str(int(n)) + r"(?!\d)", f["quote"]) for n in period_numbers):
+            continue
+        scope = normalized(f["scope"])
+        if scope not in normalized(f["quote"]):
+            continue
+        if f not in accepted:
+            accepted.append(f)
+    return accepted[:24]
+
+
+BASELINE_LABELS = ("צבר הזמנות", "צבר עבודות", "הספק מחובר", "צבר בשל", "EBITDA", "NOI", "FFO", "ARR", "NRR",
+                   "CSM", "CET1", "NIM", "ARPU", "RevPAR", "מזומנים", "חוב נטו", "שיעור תפוסה", "נכסים מנוהלים")
+
+
+def seed_facts(old_facts, index):
+    """Recheck saved pointers against read sources; discover only unambiguous labelled lines.
+
+    Does not call an AI, reclassify a report, update jobs or enqueue notifications.
+    Ambiguous tables are left missing for future source-backed extraction.
+    """
+    candidates = []
+    for raw in old_facts if isinstance(old_facts, list) else []:
+        if not isinstance(raw, dict) or not quantities(raw.get("value", "")):
+            continue
+        for (source, page), body in index.items():
+            if source != raw.get("source"):
+                continue
+            for match in AMOUNT.finditer(normalized(body)):
+                quote = normalized(body)[max(0, match.start()-100):match.end()+100]
+                f = {**raw, "source": source, "page": page, "quote": quote}
+                accepted = verify_facts([f], index)
+                candidates.extend(accepted)
+                if accepted:
+                    break
+    for (source, page), body in index.items():
+        for line in body.splitlines():
+            # Requiring explicit scope and date in the same line avoids guessing
+            # which of several period/segment columns a value belongs to.
+            dates = re.findall(r"\b\d{1,2}[./]\d{1,2}[./]20\d{2}\b|\b20\d{2}-\d{2}-\d{2}\b", line)
+            if len(set(dates)) != 1 or "מאוחד" not in line or len(quantities(line)) != 1 or len(line) > 500:
+                continue
+            label = next((label for label in BASELINE_LABELS if label in line), None)
+            match = AMOUNT.search(normalized(line))
+            if label and match:
+                metric = ("תחזית " if re.search(r"תחזית|צפוי|יעד|forecast", line, re.I) else "") + label
+                candidates.extend(verify_facts([dict(metric=metric, value=match[0], period=dates[0], scope="מאוחד",
+                    source=source, page=page, quote=line.strip())], index))
+    unique = {tuple(f[k] for k in FACT_FIELDS[:-1]): f for f in candidates}
+    return list(unique.values())[:32]
+
+
+def init(db):
+    db.executescript('''
+    CREATE TABLE IF NOT EXISTS verified_company_facts (
+      issuer TEXT, rid TEXT, metric TEXT, period TEXT, scope TEXT, payload TEXT, saved REAL,
+      PRIMARY KEY(issuer,rid,metric,period,scope));
+    CREATE TABLE IF NOT EXISTS company_event_stages (
+      issuer TEXT, name TEXT, rid TEXT, published TEXT, stage TEXT, payload TEXT,
+      PRIMARY KEY(issuer,name,rid));
+    CREATE TABLE IF NOT EXISTS card_enrichment (
+      issuer TEXT, rid TEXT, status TEXT, facts INTEGER, tried REAL,
+      PRIMARY KEY(issuer,rid));
+    CREATE TABLE IF NOT EXISTS analysis_quality (
+      rid TEXT PRIMARY KEY, provider TEXT, facts INTEGER, issue_codes TEXT, seconds REAL, checked REAL);
+    ''')
+
+
+def remember(db, issuer, rid, facts):
+    if not issuer:
+        return
+    with db:
+        for f in facts:
+            db.execute("INSERT OR REPLACE INTO verified_company_facts VALUES (?,?,?,?,?,?,?)",
+                       (str(issuer), str(rid), f["metric"], f["period"], f["scope"], json.dumps(f, ensure_ascii=False), time.time()))
+
+
+def history_facts(db, issuer, rid=None):
+    rows = db.execute("SELECT payload FROM verified_company_facts WHERE issuer=? AND (? IS NULL OR CAST(rid AS INTEGER)<?) "
+                      "ORDER BY CAST(rid AS INTEGER) DESC LIMIT 120", (str(issuer), rid, int(rid) if rid else None))
+    result, seen = [], set()
+    for (payload,) in rows:
+        f = json.loads(payload)
+        key = (f["metric"], f["period"], f["scope"])
+        if key not in seen:
+            result.append(f)
+            seen.add(key)
+    return result
+
+
+def context(db, issuer, rid=None):
+    facts = history_facts(db, issuer, rid)
+    categories = {
+        "פעילות וצבר": r"צבר|הספק|מכירות|הזמנות|ARR|תפוסה|אשראי|נכסים מנוהלים",
+        "רווחיות ותזרים": r"רווח|EBITDA|FFO|NOI|תזרים|מרווח|CSM|NIM",
+        "מימון ונזילות": r"חוב|מזומן|נזילות|פירעון|קובננט|CET1|כושר",
+        "תחזית": r"תחזית|צפוי|יעד|forecast|guidance",
+    }
+    lines = ["נתוני השוואה עם קטע מקור מאומת (היסטוריים; בדוק תקופה והיקף):"]
+    selected = set()
+    for category, pattern in categories.items():
+        matches = [f for f in facts if re.search(pattern, f["metric"], re.I)]
+        added = 0
+        for f in matches:
+            identity = (f["metric"], f["scope"])
+            if identity in selected:
+                continue
+            lines.append(f"• {f['metric']}: {f['value']}; {f['period']}; {f['scope']}; מקור {f['source']}, עמוד {f['page']}")
+            selected.add(identity)
+            added += 1
+            if added >= 2:
+                break
+        if not matches:
+            lines.append(f"• {category}: חסר נתון מאומת; אין להסיק אפס.")
+    lines.append("תחזיות היסטוריות אינן תחזיות בתוקף בלי אישור עדכני. אין להשוות מאוחד למגזר או חלק חברה ל-100% פרויקט.")
+    return "\n".join(lines)
+
+
+def verify_event(event, index):
+    if not isinstance(event, dict):
+        return None
+    e = {k: str(event.get(k) or "").strip() for k in EVENT_FIELDS}
+    if (e["stage"] not in STAGES or not 4 <= len(e["name"]) <= 100 or len(e["quote"]) > 500
+            or e["name"] in ("הפרויקט", "העסקה", "החברה", "ההסכם", "פרויקט", "עסקה")):
+        return None
+    if not cited_page(e, index) or normalized(e["name"]) not in normalized(e["quote"]):
+        return None
+    if not re.search(STAGES[e["stage"]][1], e["quote"]):
+        return None
+    if e["stage"] not in ("announced", "delayed") and re.search(
+            r"צפוי|צפויה|טרם|בכפוף|אם י|לא הושל|לא נחת|עתיד|תושלם|יושלם", e["quote"]):
+        return None
+    return e
+
+
+def remember_event(db, issuer, rid, published, event):
+    if not issuer or not event or not published:
+        return
+    e = dict(event)
+    prev = e["previous_report"]
+    if prev and not db.execute("SELECT 1 FROM company_event_stages WHERE issuer=? AND name=? AND rid=?",
+                               (str(issuer), e["name"], prev)).fetchone():
+        e["previous_report"] = ""
+    with db:
+        db.execute("INSERT OR REPLACE INTO company_event_stages VALUES (?,?,?,?,?,?)",
+                   (str(issuer), e["name"], str(rid), published, e["stage"], json.dumps(e, ensure_ascii=False)))
+
+
+def event_context(db, issuer, rid):
+    rows = db.execute("SELECT name,rid,published,stage,payload FROM company_event_stages WHERE issuer=? AND CAST(rid AS INTEGER)<? "
+                      "ORDER BY CAST(rid AS INTEGER) DESC LIMIT 8", (str(issuer), int(rid))).fetchall()
+    if not rows:
+        return ""
+    lines = ["שלבי אירועים מאומתים בעבר — אין בכך אישור מסירה או הוכחה שהושלם שלב נוסף:"]
+    for name, old_id, published, stage, payload in rows:
+        e = json.loads(payload)
+        lines.append(f"• {name}: {STAGES[stage][0]}, {published}; דיווח {old_id}; מקור {e['source']}, עמוד {e['page']}")
+    return "\n".join(lines)
+
+
+def baseline_quantities(card):
+    if not card:
+        return []
+    result = []
+    for metric in card.get("metrics", {}).values():
+        for key in ("current", "prior", "annual"):
+            if metric.get(key) is not None:
+                result.append((Decimal(str(metric[key])), card["currency"], Decimal(0)))
+    if card.get("market_cap") is not None:
+        result.append((Decimal(str(card["market_cap"])), "ILS", Decimal(0)))
+    return result
+
+
+def issues(result, verified, historical=(), card=None, partial=False, filing_text=""):
+    """Check central money/percent/capacity claims; never claim full semantic verification."""
+    codes = []
+    body = result.get("summary", "") + "\n" + result.get("importance", "")
+    allowed = [q for f in list(verified) + list(historical) for q in quantities(f["value"])]
+    allowed += baseline_quantities(card)
+    # A current transaction may state an amount without the explicit date and
+    # group scope required for a reusable financial baseline. Trace that amount
+    # directly to the current filing instead of blocking it or storing invented
+    # period/scope metadata. This is numeric traceability, not semantic proof.
+    allowed += quantities(filing_text)
+    if any(not contains_quantity(q, allowed) for q in quantities(body)):
+        codes.append("unsupported_quantity")
+    if result.get("decision") == "material":
+        if not all(re.search(label + r"\s*[^;\n]{5,}", result.get("importance", ""))
+                   for label in ("חדש:", "ביחס לחברה:", "השפעה:", "תנאים:")):
+            codes.append("company_explanation_incomplete")
+    if partial and result.get("decision") in ("not_material", "duplicate"):
+        codes.append("partial_source_before_rejection")
+    if re.search(r"פיתוח משותף|הסכם פיתוח|טכנולוגיה חדשה|מוצר חדש|מערכת .{0,20}חדשה", filing_text):
+        assessment = result.get("economic_assessment", "")
+        if result.get("decision") == "not_material" and not (
+                all(label in assessment for label in ("שינוי", "מנגנון", "היקף", "תנאים"))
+                and re.search(r"מסחור|טכנולוג|מחקר|פיתוח|קניין|מוצר|שוק|לקוחות", assessment)):
+            codes.append("strategic_context_missing")
+    if (re.search(r"יושקע מחדש|השקעה חוזרת|ישקיע מחדש", filing_text)
+            and re.search(r"(?:רווח|תזרים|תזרימ).{0,80}(?:מנוטרל|מתאפס)|(?:מנוטרל|מתאפס).{0,60}(?:רווח|תזרים)", body)):
+        codes.append("unsupported_cash_profit_netting")
+    return codes
+
+
+def record_check(db, rid, provider, facts, codes, seconds):
+    with db:
+        db.execute("INSERT OR REPLACE INTO analysis_quality VALUES (?,?,?,?,?,?)",
+                   (str(rid), provider, len(facts), json.dumps(codes), seconds, time.time()))
+
+
+def status(db):
+    return {"version": VERSION,
+            "verified_facts": db.execute("SELECT COUNT(*) FROM verified_company_facts").fetchone()[0],
+            "companies_with_verified_facts": db.execute("SELECT COUNT(DISTINCT issuer) FROM verified_company_facts").fetchone()[0],
+            "event_stages": db.execute("SELECT COUNT(*) FROM company_event_stages").fetchone()[0],
+            "enriched_reports": db.execute("SELECT COUNT(*) FROM card_enrichment WHERE status='checked'").fetchone()[0],
+            "checks": db.execute("SELECT COUNT(*) FROM analysis_quality").fetchone()[0]}

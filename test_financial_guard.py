@@ -8,6 +8,8 @@ import types
 import unittest
 import cards
 import economics
+import quality
+import time
 
 BAD = {'decision': 'not_material', 'summary': 'הדוח הרבעוני לשנת 2026 אינו מכיל מידע מהותי אודות עסקה או שינוי בעלות', 'importance': 'אין מידע על עסקה או שינוי בעלות שמצדיק סיווג מהותי', 'missing': ''}
 
@@ -33,18 +35,19 @@ class FinancialGuardTests(unittest.TestCase):
             def get(self,k): return self.meta.get(k)
             def set(self,k,v): self.meta[k]=v
         state=State()
+        quality.init(state.db)
         cached={'docs': [], 'parts': [{'text': 'מקור כספי לבדיקה'}], 'context': {'title':'דוח רבעון 3 לשנת 2026'}, 'compacted': True}
         state.db.execute('INSERT INTO document_cache VALUES (?,?)',('9999991',json.dumps(cached)))
         state.db.execute('INSERT INTO jobs VALUES (?,?)',('9999991','דוח רבעון 3 לשנת 2026'))
         result=dict(BAD)
         calls=[]
         def analyze(*args): calls.append(args);return dict(result)
-        ns=dict(json=json,re=re,cards=cards,economics=economics,LOG=logging.getLogger('test'),WorkDeferred=Deferred,AnalysisRateLimit=type('Rate',(Exception,),{}),AnalysisFailure=type('Failure',(Exception,),{}),rules=types.SimpleNamespace(classify=lambda s:(None,None)),reporting_company=lambda *a:'',adjustment_rows=lambda p:[],event_kind=lambda t:'financial',analyze_with_backup=analyze,insurance_transition=lambda t:False)
+        ns=dict(quality=quality,time=time,json=json,re=re,cards=cards,economics=economics,LOG=logging.getLogger('test'),WorkDeferred=Deferred,AnalysisRateLimit=type('Rate',(Exception,),{}),AnalysisFailure=type('Failure',(Exception,),{}),rules=types.SimpleNamespace(classify=lambda s:(None,None)),reporting_company=lambda *a:'',adjustment_rows=lambda p:[],event_kind=lambda t:'financial',analyze_with_backup=analyze,insurance_transition=lambda t:False)
         exec(compile(ast.Module(body=[node],type_ignores=[]),'main.py','exec'),ns)
         with self.assertRaises(Deferred):ns['evaluate'](state,'9999991','unused','mock','mock')
         self.assertEqual(ns['evaluate'](state,'9999991','unused','mock','mock')[0]['decision'],'unknown')
         self.assertTrue(any('בקרת דוח כספי' in p.get('text','') for p in calls[-1][1]))
-        result.update(decision='material')
+        result.update(decision='material',importance='חדש: שינוי תוצאות; ביחס לחברה: שינוי במגזר; השפעה: שיפור פעילות; תנאים: ללא תנאי מתלה')
         self.assertEqual(ns['evaluate'](state,'9999991','unused','mock','mock')[0]['decision'],'material')
         self.assertEqual(state.db.execute('SELECT count(*) FROM outbox').fetchone()[0],0)
         self.assertEqual(json.loads(state.db.execute('SELECT payload FROM document_cache').fetchone()[0]),cached)

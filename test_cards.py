@@ -91,7 +91,7 @@ class CardTests(unittest.TestCase):
         self.assertEqual([r["base"] for r in item["ratios"]], ["net", "equity"])
         self.assertAlmostEqual(item["pct"], 640 / 798 * 100, places=1)
         text = cards.impact_text([item], self.card, FX)
-        for piece in ("630–650 מיליון ₪", "80% מהרווח הנקי ב-12 חודשים", "17% מההון העצמי", "גבוהה מאוד", "ספטמבר 2026"):
+        for piece in ("630–650 מיליון ₪", "80% מהרווח הנקי ב-12 חודשים", "17% מההון העצמי", "רווח חד-פעמי אינו רווח ליבה", "ספטמבר 2026"):
             self.assertIn(piece, text)
         self.assertNotIn("שער יציג", text)
 
@@ -224,7 +224,7 @@ class StoreTests(unittest.TestCase):
             for _ in range(5):
                 cards.refresh_one(self.state)
         self.assertEqual(api.call_count, 4)
-        self.assertEqual(cards.status(self.state.db), {"cards": 2, "fresh": 2, "events": 0, "reports": 6, "kpis": 0})
+        self.assertEqual({k:v for k,v in cards.status(self.state.db).items() if k != "quality"}, {"cards": 2, "fresh": 2, "events": 0, "reports": 6, "kpis": 0})
 
     def test_old_format_card_is_rebuilt_and_every_report_period_is_kept(self):
         self.save(card={k: v for k, v in self.card.items() if k != "v"})
@@ -335,7 +335,7 @@ class EvaluateTests(unittest.TestCase):
             self.state.db.execute("INSERT INTO jobs(id,subject,url) VALUES ('5','שטראוס גרופ-השלמת אופציה','u')")
             self.state.db.execute("INSERT INTO meta VALUES ('fx',?)", (json.dumps({**FX, "at": time.time(), "tried": time.time()}),))
         self.answer = {"decision": "material", "duplicate_of": "", "company": "x", "title": "השלמת אופציה", "reported_at": "24.12.2026",
-                       "summary": "השלמת מימוש", "importance": "איחוד לראשונה", "impact": "חיובי", "confidence": "גבוהה",
+                       "summary": "השלמת מימוש", "importance": "חדש: איחוד לראשונה; ביחס לחברה: שינוי מבנה הפעילות; השפעה: רווח מדידה חד פעמי; תנאים: המימוש הושלם", "impact": "חיובי", "confidence": "גבוהה",
                        "missing": "", "sector": "מזון", "facts": [], "impacts": [impact()]}
 
     def evaluate(self):
@@ -359,11 +359,11 @@ class EvaluateTests(unittest.TestCase):
 
     def test_periodic_report_saves_its_backlog(self):
         self.answer.update(title="דוח רבעון 3 לשנת 2026", impacts=[], facts=[
-            {"metric": "צבר הזמנות", "value": '900 מיליון ש"ח', "period": "30.9.2026", "scope": "מאוחד", "source": "d", "page": "2"}],
+            {"metric": "צבר הזמנות", "value": '900 מיליון ש"ח', "period": "30.9.2026", "scope": "מאוחד", "source": "https://mayafiles.tase.co.il/test.htm", "page": "HTML", "quote": 'צבר ההזמנות מאוחד ליום 30.9.2026 הוא 900 מיליון ש"ח'}],
             economic_assessment="שינוי: גידול בצבר; מנגנון: הזמנות חדשות; היקף: 900 מיליון; תנאים: אין תנאים מיוחדים")
         def collect(url, context):
             context.update(issuer="746", issuer_name="שטראוס גרופ", title="דוח רבעון 3 לשנת 2026", published="2026-11-24")
-            return ["d"], [{"text": "מקור: d"}, {"text": 'צבר ההזמנות ליום 30.9.2026 הוא 900 מיליון ש"ח'}]
+            return ["https://mayafiles.tase.co.il/test.htm"], [{"text": "מקור: https://mayafiles.tase.co.il/test.htm"}, {"text": 'צבר ההזמנות מאוחד ליום 30.9.2026 הוא 900 מיליון ש"ח'}]
         with patch.object(main, "collect_documents", side_effect=collect), \
                 patch.object(cards, "_json", side_effect=lambda u: FOOD if "financials" in u else DETAILS), \
                 patch.object(main, "analyze_with_backup", side_effect=lambda *a: json.loads(json.dumps(self.answer))):

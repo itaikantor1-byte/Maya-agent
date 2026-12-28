@@ -213,7 +213,7 @@ class PipelineAdditionsTests(unittest.TestCase):
                'GROQ_API_KEY': 'g', 'OPENAI_API_KEY': 'p'}
         with patch.dict(os.environ, env):
             names = [p for p, _ in main.provider_routes('a', 'k')]
-        self.assertEqual(names, ['gemini:a', 'gemini:b', 'mistral', 'openrouter'])
+        self.assertEqual(names, ['gemini:a', 'gemini:b', 'openrouter'])
 
 
 if __name__ == '__main__':

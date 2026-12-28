@@ -28,6 +28,7 @@ import cards
 import extract
 import rules
 import economics
+import quality
 import subscribers
 
 LOG = logging.getLogger("maya")
@@ -73,6 +74,10 @@ class Retryable(Exception):
 
 class AnalysisUnresolved(Retryable):
     """A completed model response could not establish materiality."""
+
+
+class QualityUnresolved(AnalysisUnresolved):
+    """One evidence review was exhausted; retain for monitoring without more AI calls."""
 
 
 class NeedsModel(Exception):
@@ -600,6 +605,7 @@ def collect_documents(url, context=None):
     if not parts:
         raise Retryable("combined document limit" if skipped else "no original documents")
     if context is not None:
+        context["skipped_documents"] = skipped
         context["economic_evidence"] = economics.excerpts(parts, extract.pdf_pages)
     compact, note = extract.compact_parts(parts, analysis_budget(context))
     LOG.info("Report %s compacted chars_before=%d chars_after=%d", report_id(url), total,
@@ -684,8 +690,8 @@ impact (חיובי/שלילי/מעורב/לא ניתן לקבוע), confidence (
 הבחן בין מהותיות לבין כיוון ההשפעה. נסח מסקנות כהערכה מותנית ולא כהבטחה.
 פתח את התקציר בשינוי החדש ובמספר החשוב ביותר. הצג נתוני עבר כרקע בלבד. הסבר גם סיכון איכותי
 כגון אובדן שליטה או הפרת אמת מידה מהותית. השווה תוצאות לתקופה המקבילה ולתחזית כאשר הן זמינות.
-בשדה facts החזר מערך עד 12 נתוני השוואה שפורסמו במסמכים הרשמיים המצורפים בלבד: הכנסות, EBITDA, חוב נטו,
-נזילות, תחזית ומדדים ענפיים. לכל נתון metric,value,period,scope,source,page כמחרוזות:
+בשדה facts החזר מערך עד 24 נתוני השוואה שפורסמו במסמכים הרשמיים המצורפים בלבד: הכנסות, EBITDA, חוב נטו,
+נזילות, תחזית ומדדים ענפיים. לכל נתון metric,value,period,scope,source,page,quote כמחרוזות:
 כלול מטבע ויחידות בערך, תקופה ותאריך מפורשים, מגזר או מאוחד, וכתובת מדויקת מתוך המסמכים.
 הפרד ביצוע בפועל מתחזית. אם חסרה אסמכתא השמט את הנתון. בציטוט נתון קודם כלול תקופה ומקור.
 ציין תנאים וסיכונים והפרד עובדות מהערכתך. אין להבטיח תגובת מניה.'''
@@ -709,7 +715,7 @@ SECTOR_PLAYBOOK = '''
 - אשראי חוץ-בנקאי: היקף תיק האשראי, מרווח, הפרשות וחובות בעייתיים, מינוף ומקורות מימון.
 - תיירות ומלונאות: תפוסה, מחיר ממוצע לחדר (ADR), RevPAR.
 לכל סקטור אחר בחר את 4–6 המדדים המקובלים בו. בשדה importance הצג את מדדי הסקטור המרכזיים ואת השינוי בהם, ובשדה missing ציין אילו מדדי מפתח של הסקטור לא נמצאו במסמכים. אל תמציא מדד שאינו מופיע במקור.'''
-SYSTEM = SYSTEM.replace("סכום שדות הטקסט עד 2700 תווים", "סכום שדות הטקסט עד 3300 תווים") + SECTOR_PLAYBOOK + economics.POLICY + cards.IMPACT_POLICY
+SYSTEM = SYSTEM.replace("סכום שדות הטקסט עד 2700 תווים", "סכום שדות הטקסט עד 3300 תווים") + SECTOR_PLAYBOOK + economics.POLICY + cards.IMPACT_POLICY + quality.POLICY
 FIELDS = ["decision", "duplicate_of", "company", "title", "reported_at", "summary", "importance", "impact", "confidence", "missing", "sector"]
 
 
@@ -760,11 +766,13 @@ def analyze(parts, previous, model, key, *, backup_available=None):
     started = time.monotonic()
     schema = {"type": "object", "properties": {k: {"type": "string"} for k in FIELDS}, "required": FIELDS}
     schema["properties"]["economic_assessment"] = {"type": "string"}
-    fact_fields = ("metric", "value", "period", "scope", "source", "page")
+    fact_fields = quality.FACT_FIELDS
     schema["properties"]["facts"] = {"type": "array", "items": {"type": "object",
         "properties": {k: {"type": "string"} for k in fact_fields}, "required": list(fact_fields)}}
     schema["properties"]["impacts"] = {"type": "array", "items": {"type": "object",
         "properties": {k: {"type": "string"} for k in cards.IMPACT_FIELDS}, "required": list(cards.IMPACT_FIELDS)}}
+    schema["properties"]["event"] = {"type": "object",
+        "properties": {k: {"type": "string"} for k in quality.EVENT_FIELDS}}
     body = {"systemInstruction": {"parts": [{"text": SYSTEM}]},
             "contents": [{"role": "user", "parts": [{"text": "התראות קודמות לצורך השוואה בלבד: " + json.dumps(previous, ensure_ascii=False)}] + parts}],
             "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema}}
@@ -833,20 +841,23 @@ def check_adjustment_numbers(result, parts):
 def checked_result(a, parts, previous):
     if not isinstance(a, dict):
         raise ValueError("invalid result")
-    fact_fields = ("metric", "value", "period", "scope", "source", "page")
+    fact_fields = quality.FACT_FIELDS
     sources = {p["text"].removeprefix("מקור: ") for p in parts if p.get("text", "").startswith("מקור: ")}
     facts = a.pop("facts", [])
     assessment = a.pop("economic_assessment", "")
     impacts = a.pop("impacts", [])
+    event = a.pop("event", None)
     validate_analysis(a, previous)
     check_adjustment_numbers(a, parts)
     if economics.assessment_valid(assessment):
         a["economic_assessment"] = assessment
     a["facts"] = [f for f in facts if isinstance(f, dict)
-                  and all(isinstance(f.get(k), str) and len(f[k]) <= 350 for k in fact_fields)
+                  and all(isinstance(f.get(k), str) and len(f[k]) <= (500 if k == "quote" else 350) for k in fact_fields)
                   and all(f[k].strip() for k in fact_fields if k != "page")
-                  and f["source"] in sources][:12] if isinstance(facts, list) else []
+                  and f["source"] in sources][:24] if isinstance(facts, list) else []
     a["impacts"] = cards.clean(impacts)
+    if isinstance(event, dict):
+        a["event"] = {k: str(event.get(k) or "")[:500] for k in quality.EVENT_FIELDS}
     return a
 
 
@@ -1009,7 +1020,7 @@ def analyze_chat(parts, previous, url, api_key, model, label, max_chars=0, max_t
     text = "\n\n".join(p["text"] for p in parts)
     if max_chars and len(text) > max_chars:
         raise ValueError("input exceeds provider limit")
-    fields = ", ".join(FIELDS) + ", facts, impacts"
+    fields = ", ".join(FIELDS) + ", facts, impacts, event, economic_assessment"
     body = {"model": model,
             "messages": [{"role": "system", "content": SYSTEM + "\nהחזר אובייקט JSON יחיד עם השדות: " + fields},
                          {"role": "user", "content": "התראות קודמות לצורך השוואה בלבד: "
@@ -1403,17 +1414,43 @@ def company_context(state, issuer, rid):
         "SELECT id,summary,facts,decision FROM company_reports WHERE issuer=? AND CAST(id AS INTEGER)<? "
         "ORDER BY CAST(id AS INTEGER) DESC LIMIT 50", (issuer, int(rid))).fetchall()
     history = {i: summary for i, summary, _, decision in rows if decision == "material"}
-    facts = []
-    seen = set()
-    for _, _, encoded, _ in rows:
-        for f in json.loads(encoded):
-            identity = tuple(f[k] for k in ("metric", "period", "scope", "value"))
-            if identity not in seen:
-                facts.append(f)
-                seen.add(identity)
-                if len(facts) == 36:
-                    return history, facts
-    return history, facts
+    # Legacy model facts had only a URL, not a verified quote. They may be
+    # rechecked by the idle enrichment loop, never promoted blindly.
+    return history, quality.history_facts(state.db, issuer, rid)[:36]
+
+
+def read_company_baseline(rid, issuer):
+    """Read official attachments for memory only, without analysis, replay or delivery.
+
+    API-only, at most two PDFs plus the form; each file uses existing byte and
+    timeout limits. No browser/document lock: new input retains its own worker.
+    """
+    context = {}
+    urls = api_documents("https://maya.tase.co.il/reports/details/" + rid, context)
+    if context.get("issuer") != issuer:
+        raise ValueError("issuer mismatch")
+    ordered = sorted(urls, key=lambda u: (not u.lower().endswith(".pdf"), u))[:3]
+    parts, total = [], 0
+    for url in ordered:
+        if STOP.is_set():
+            break
+        try:
+            part = download(url)
+        except DocumentTooLarge:
+            continue
+        total += len(json.dumps(part))
+        if total > 18 * 1024 * 1024:
+            break
+        parts.extend([{"text": "מקור: " + url}, part])
+    compact, _ = extract.compact_parts(parts, 150000)
+    index = quality.pages(compact)
+    if not index:
+        raise ValueError("no readable source pages")
+    return index
+
+
+def enrich_company_memory(state):
+    cards.enrich_one(state, read_company_baseline)
 
 
 def verified_adjustment(title, parts, previous, report_date):
@@ -1600,9 +1637,26 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
             return exact, docs, issuer
     if documents_only:
         raise NeedsModel()
+    source_index = quality.pages(parts)
+    # These are excerpts of this filing extracted before page selection, not
+    # the historical context added below. Keep footnote evidence verifiable.
+    for item in context.get("economic_evidence", []):
+        source = item.get("source", "")
+        if source in docs and quality.official(source):
+            page = item.get("page", "1") if source.lower().endswith(".pdf") else "HTML"
+            source_index[source, page] = source_index.get((source, page), "") + "\n" + item.get("text", "")
     filing_text = "\n".join([p["text"] for p in parts if "text" in p]
                             + [e.get("text", "") for e in context.get("economic_evidence", [])])
     parts = list(parts)
+    event_history = quality.event_context(state.db, issuer, rid) if issuer else ""
+    if event_history:
+        parts.append({"text": event_history})
+    quality_review = state.get("quality_review:" + rid)
+    if quality_review:
+        parts.append({"text": "בקרת פרסום נוספת: נמצאו בעיות ראיה/נימוק בפלט הקודם: " + quality_review +
+            ". בדוק מול המקור המצוטט. השמט קביעה מספרית שאינה נתמכת; אל תמציא ציטוט. "
+            "בחן משמעות אסטרטגית בנפרד מגודל ההזמנה, והפרד תקופות הכנסה והשקעה. "
+            "אם החסר קריטי החזר unknown. אין לסווג material רק כדי לעבור בקרה."})
     economic_parts, economic_sources = economics.context(state.db, issuer, rid, context.get("title", ""),
         parts, context.get("economic_evidence", []), context.get("published", ""))
     parts.extend(economic_parts)
@@ -1640,12 +1694,15 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
                              for holder, opening, change, closing, date in rows)
         parts.insert(0, {"text": "מיפוי עמודות מאומת חשבונית מטבלת התאמת ההחזקות:\n" + labelled +
             "\nאין להחליף יתרת פתיחה בתנועת התאמה. התאמה אינה מוכיחה רכישה במועד הפרסום; קרא גם הערות שוליים."})
+    quality_started = time.monotonic()
     try:
         a = analyze_with_backup(state, parts, previous, model, key, priority)
     except (AnalysisRateLimit, WorkDeferred):
         raise
     except Exception as exc:
         raise AnalysisFailure("analysis request failed") from exc
+    a["facts"] = quality.verify_facts(a.get("facts", []), source_index)
+    event = quality.verify_event(a.pop("event", None), source_index)
     fx = cards.rates(state.db) if card else {}
     measured = cards.quantify(card, a.pop("impacts", []), filing_text, facts, fx,
                               cards.kpis(state.db, card_issuer) if card else None)
@@ -1657,9 +1714,10 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
         a["quant"] = cards.results_text(card, official_title)
     if financial_review and card_issuer:
         cards.save_kpis(state.db, card_issuer, rid, official_title, a.get("facts"), filing_text)
-    # A verified large effect on the company contradicts "not material": ask once more, with the numbers.
+    # A quantified business change needs a company-specific assessment before rejection.
     contradiction = (a["decision"] == "not_material" and cards.significant(measured)
-                     and not excluded_notice(official_title))
+                     and not excluded_notice(official_title)
+                     and not economics.assessment_valid(a.get("economic_assessment")))
     if (contradiction or economics.needs_review(a, parts)
             or economics.financial_event_only_rejection(a, financial_review)) and not reviewed:
         reason = (a["quant"] + "\n" if contradiction else "") + a.get("importance", "")
@@ -1679,9 +1737,29 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
     if xbrl:
         known = {(f["metric"], f["period"]) for f in a.get("facts", [])}
         a["facts"] = (a.get("facts", []) + [f for f in xbrl["facts"] if (f["metric"], f["period"]) not in known])[:24]
+    problems = quality.issues(a, a.get("facts", []), facts, card,
+                              partial=bool(context.get("skipped_documents")), filing_text=filing_text)
     if a["decision"] == "not_material" and insurance_transition(official_title):
-        a["decision"] = "material"
-        a["importance"] = "השינוי במעמד בעל העניין של קבוצת הביטוח עונה על כלל המעקב האישי שלך. " + a["importance"]
+        # A title is a reason to inspect the source, never proof of a status change.
+        problems.append("insurer_status_requires_source_review")
+    quality.record_check(state.db, rid, a.get("provider", "unknown"), a.get("facts", []),
+                         problems, time.monotonic() - quality_started)
+    LOG.info("Report %s quality=%s verified_facts=%d issues=%s seconds=%.2f", rid, quality.VERSION,
+             len(a.get("facts", [])), ",".join(problems) or "none", time.monotonic()-quality_started)
+    if problems and a["decision"] != "unknown":
+        if not quality_review:
+            state.set("quality_review:" + rid, ",".join(problems))
+            raise WorkDeferred(2)
+        a["decision"] = "unknown"
+        a["quality_unresolved"] = True
+        a["missing"] = "לא הושלמה בקרת ראיות וקשר לחברה לאחר בדיקה נוספת."
+    if a["decision"] == "unknown" and quality_review:
+        a["quality_unresolved"] = True
+    if issuer and a["decision"] in ("material", "not_material", "duplicate") and not historical:
+        # XBRL facts are computed separately; only quote-backed facts belong in
+        # this source memory. Neither this operation nor the idle loop queues alerts.
+        quality.remember(state.db, issuer, rid, quality.verify_facts(a.get("facts", []), source_index))
+        quality.remember_event(state.db, issuer, rid, context.get("published", ""), event)
     if a["decision"] == "material":
         cited = [f["source"] for f in facts if f["source"] in a["importance"]]
         docs = list(dict.fromkeys(docs + cited + economic_sources))
@@ -1832,6 +1910,8 @@ def process(state, model, key, documents_only=False):
                         ensure_ascii=False))
                 if a["decision"] == "unknown":
                     LOG.warning("Report %s analysis_unresolved decision=unknown provider=%s; not a non-material classification", rid, a.get("provider", "unknown"))
+                    if a.get("quality_unresolved"):
+                        raise QualityUnresolved("evidence review exhausted")
                     raise AnalysisUnresolved("model could not verify content")
                 state.db.execute("UPDATE jobs SET analysis=? WHERE id=?", (json.dumps({"analysis": a, "docs": docs, "issuer": issuer}, ensure_ascii=False), rid))
                 state.db.commit()
@@ -1878,7 +1958,7 @@ def process(state, model, key, documents_only=False):
             # Never log exception strings: HTTP clients may include token-bearing URLs.
             LOG.warning("Report %s failed at %s (%s), attempt %d reason=%s", rid, stage, type(exc).__name__, attempts + 1,
                         document_failure_reason(exc) if stage == "documents" else analysis_failure_reason(exc))
-            if attempts + 1 < 3:
+            if attempts + 1 < 3 and not isinstance(exc, QualityUnresolved):
                 state.retry(rid, delay=60 if isinstance(exc, AnalysisUnresolved) else 900)
             else:
                 with state.db:
@@ -2315,6 +2395,7 @@ def main():
              ("subscription_delivery", 5, subscribers.deliver, (os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"], MAX_ALERT_AGE)),
              ("mail_watchdog", 60, mail_watchdog, (os.environ["TELEGRAM_CHAT_ID"],)),
              ("cards", 45, cards.refresh_one, ()),
+             ("company_memory", 90, enrich_company_memory, ()),
              ("health", 1800, log_health, ()),
              ("mail_cleanup", 120, trash_sent_mail, ())]
     workers = [threading.Thread(target=run_loop, args=(os.environ["STATE_DB"], *loop),
@@ -2324,6 +2405,7 @@ def main():
     LOG.info("Private subscriptions %s active; owner approval required", subscribers.VERSION)
     LOG.info("Economic context %s active", economics.VERSION)
     LOG.info("Company cards %s active", cards.VERSION)
+    LOG.info("Company quality %s active; source memory only, historical replay off", quality.VERSION)
     LOG.info("Maya monitor started with independent mail, analysis and delivery loops")
     for worker in workers:
         worker.join()

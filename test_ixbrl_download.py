@@ -1,5 +1,6 @@
 """Offline download regressions; never imports or starts the production worker."""
 import ast
+import logging
 import base64
 from pathlib import Path
 import re
@@ -23,7 +24,7 @@ class Response:
 class DownloadTests(unittest.TestCase):
     def download(self, data, path='/ixbrl/X1.htm'):
         ns = dict(re=re, base64=base64, urlsplit=urlsplit, urljoin=urljoin,
-                  BeautifulSoup=BeautifulSoup, Retryable=ValueError,
+                  BeautifulSoup=BeautifulSoup, Retryable=ValueError, DocumentTooLarge=ValueError, LOG=logging.getLogger("test"),
                   MAX_BYTES=12*1024*1024, MAX_IXBRL_BYTES=24*1024*1024,
                   document_url=lambda u: urlsplit(u).hostname == 'mayafiles.tase.co.il',
                   requests=types.SimpleNamespace(get=lambda *a, **kw: Response(data)))
