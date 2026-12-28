@@ -36,7 +36,7 @@ class CompatProviderTests(unittest.TestCase):
         with patch.dict(os.environ, env, clear=False):
             names = [p for p, _ in main.provider_routes('g', 'gk')]
             slots = main.compat_providers()
-        self.assertEqual(names[:4], ['gemini:g', 'compat:cerebras', 'compat:compat2', 'mistral'])
+        self.assertEqual(names[:4], ['gemini:g', 'compat:cerebras', 'compat:compat2'])
         self.assertEqual(slots[0]['url'], 'https://api.example-one.test/v1/chat/completions')
         self.assertEqual(slots[1]['url'], 'https://two.test/v1/chat/completions')
         self.assertEqual(slots[1]['max_chars'], 30000)
@@ -77,7 +77,7 @@ class OpenRouterChatTests(unittest.TestCase):
     def test_text_reports_use_chat_api_with_large_budget_and_low_reasoning(self):
         self.state.set('gemini:g_resume', main.time.time() + 3600)
         with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'k', 'GEMINI_MODELS': 'g'}), \
-                patch.object(main.requests, 'post', return_value=reply(json.dumps(ANSWER, ensure_ascii=False))) as post:
+                patch.object(main, 'bounded_analysis_post', return_value=reply(json.dumps(ANSWER, ensure_ascii=False))) as post:
             result = main.route_analysis(self.state, [{'text': 'דיווח'}], {}, 'g', 'gk')
         body = post.call_args.kwargs['json']
         self.assertEqual(post.call_args.args[0], 'https://openrouter.ai/api/v1/chat/completions')
@@ -89,7 +89,7 @@ class OpenRouterChatTests(unittest.TestCase):
     def test_cut_off_answer_retries_in_two_minutes(self):
         self.state.set('gemini:g_resume', main.time.time() + 3600)
         with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'k', 'GEMINI_MODELS': 'g'}), \
-                patch.object(main.requests, 'post', return_value=reply('{"decision"', finish='length')):
+                patch.object(main, 'bounded_analysis_post', return_value=reply('{"decision"', finish='length')):
             with self.assertRaises(main.WorkDeferred):
                 main.route_analysis(self.state, [{'text': 'דיווח'}], {}, 'g', 'gk')
         waits = [float(v) - main.time.time() for k, v in self.state.db.execute(

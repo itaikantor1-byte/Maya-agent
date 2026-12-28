@@ -31,8 +31,8 @@ Every company has a card (`cards.py`) with its latest official figures: revenue,
 
 - The card is given to the model as background for judging size.
 - The model points at the new amounts in the filing (`impacts`). The code checks that the amount, its scale and its currency are written in the document, then computes the percentage of the matching line (for example a one-time gain against 12 months of net profit). Anything that cannot be verified is dropped, and the alert goes out without it.
-- Strength: under 1% negligible, 1–5% low, 5–10% medium, 10–25% high, above 25% very high.
-- A verified effect of 10% or more that the model called not material gets one more analysis with the numbers.
+- Ratios are descriptive. There are no universal strength bands or percentile rankings from the bot's selected sample. Backlog is not recognized revenue; acquisition consideration is not profit; financing is not deleveraging.
+- A measured business change rejected without an economic explanation gets a bounded second look. A small percentage alone does not establish immateriality.
 - Every quarterly, half-year and annual report is kept per company (`card_reports`): revenue, cost of sales, expenses, profit, cash flow and balance sheet, from the start of that year. The first refresh also stores the two comparison periods Maya returns.
 - Order backlog, mature portfolio (צבר בשל), connected MW and full-year EBITDA are not in Maya's structured data. They are taken from the periodic report itself and saved (`card_kpis`) only when the number and unit are found in the report's text and the date matches. They then serve as the base for percentages in later filings.
 - Measured events are kept. Once a later report is out, the card shows how the same line has moved since, and the model sees it next time. The change includes other causes too.
@@ -44,7 +44,9 @@ When Gmail has not been read successfully for `MAIL_OUTAGE_MINUTES` (default 20)
 
 ## Validation
 
-`python -m unittest discover -v`
+`python run_offline_tests.py`
+
+This runner clears credentials from the test environment and blocks HTTP, sockets and subprocesses. Provider transport is mocked explicitly; tests never invoke a real AI provider or send mail/Telegram.
 
 Public-document discovery smoke check (no mail, Gemini or Telegram calls):
 `python main.py --inspect https://maya.tase.co.il/reports/details/1778748`
@@ -69,7 +71,20 @@ Tried in order, one attempt per dispatch; a blocked or failing provider passes t
    - `COMPAT_1_KEY`, `COMPAT_1_MODEL`
    - optional `COMPAT_1_NAME` (shown in logs) and `COMPAT_1_MAX_CHARS` (skip reports with longer input)
    - then `COMPAT_2_...` and so on.
-3. Mistral: `MISTRAL_API_KEY`, `MISTRAL_MODEL`.
-4. OpenRouter free models: `OPENROUTER_API_KEY`.
+3. OpenRouter free models: `OPENROUTER_API_KEY`. Mistral was removed from routing at the owner's request; this change does not restore it.
 
 Changing any key clears that provider's cooldown on the next start.
+
+## Company context and publication quality (company-quality-v1)
+
+`quality.py` adds source-backed memory without resetting existing cards, jobs, mail cursors or the outbox:
+
+- New model facts carry an exact quote, source URL, PDF page (or HTML), period and scope. The quote is checked against the current document before storage. Numbers and units, the metric, period tokens and scope must be present. Missing values remain missing; zero is retained only when reported. Segment/project and forecast facts are kept separately and cannot become consolidated denominators.
+- Company cards group verified facts into activity/backlog, profitability/cash flow, financing and forecasts. The original period and citation are retained. Historical forecasts are not presented as currently valid. Exact named-project stages are stored separately; an expected completion cannot become a completed milestone, and milestone memory is never proof of Telegram delivery.
+- During idle time, at most one already-known periodic report is read every 90 seconds to verify saved fact pointers or extract unambiguous labelled lines. At most three discovered official attachments are read, within existing byte limits; failures back off for a day. There is no model call, reclassification, historical job replay or notification. Ambiguous tables remain missing. This is gradual enrichment, not a claim that every company card is complete.
+- Before a new model decision is accepted, central monetary/percentage/capacity claims are checked against the current filing, verified historical facts or the official company baseline. Current transaction amounts do not need an invented financial period or consolidated scope to pass the numeric check, but they cannot become reusable financial facts without that evidence. A material alert must explain what is new, its relation to the company, the economic mechanism and remaining conditions. A development partnership cannot be rejected solely on initial order size without a strategic assessment. Reinvestment does not prove profit or cash-flow neutralization. An insurer-status headline triggers source review, not automatic classification.
+- Failed evidence checks receive one additional review. Unresolved cases become `unverified`, never `not_material`, and do not enter the outbox. The existing economic review may separately run once. Passing checks adds no model call. Source quotes increase input/output size; actual provider cost is not available here.
+
+Health logs expose verified-fact/company counts, event stages, enrichment coverage and checked-report counts. Per-report logs include issue codes, provider and analysis time; these are operational measures, not overall accuracy. The fixed offline regressions cover the observed Qualitau 1791547, Nayax 1791534 and Hagag 1791489 failure classes using synthetic outputs, plus units, periods, company/project separation, lifecycle evidence, one-review limits and no-replay/no-outbox invariants.
+
+The checks do not prove complete semantic accuracy: matching a quote or a number does not by itself validate every accounting interpretation. Unreadable scans, ambiguous tables, incomplete company coverage and project-name variants remain limitations for monitoring and sampling. Deployment verification must inspect the exact live commit and the worker's startup/health logs; no synthetic report is injected into production.

@@ -4,6 +4,7 @@ import sqlite3
 import unittest
 from unittest.mock import patch
 import economics
+import cards
 import main
 import rules
 
@@ -85,12 +86,13 @@ class EconomicsTests(unittest.TestCase):
         state.db.execute('INSERT INTO jobs(id,subject) VALUES (?,?)',(rid,'חברה - מיזוג'))
         state.db.commit()
         result={'decision':'not_material','importance':'אין ודאות להשלמת המיזוג','missing':'','facts':[]}
-        with patch.object(main,'analyze_with_backup',side_effect=lambda *a:dict(result)) as ai, patch.object(main,'download',side_effect=AssertionError('no downloads')):
+        with patch.object(cards,'ensure',return_value=None), patch.object(main,'analyze_with_backup',side_effect=lambda *a:dict(result)) as ai, patch.object(main,'download',side_effect=AssertionError('no downloads')):
             with self.assertRaises(main.WorkDeferred):main.evaluate(state,rid,'unused','mock','mock')
             self.assertEqual(main.evaluate(state,rid,'unused','mock','mock')[0]['decision'],'unknown')
             result['economic_assessment']=ASSESSMENT
             self.assertEqual(main.evaluate(state,rid,'unused','mock','mock')[0]['decision'],'not_material')
             result['decision']='material'
+            result['importance']='חדש: השלמת שינוי; ביחס לחברה: המבנה השתנה; השפעה: איחוד פעילות; תנאים: התקבלו האישורים'
             self.assertEqual(main.evaluate(state,rid,'unused','mock','mock')[0]['decision'],'material')
         self.assertEqual(state.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0],0)
         self.assertEqual(state.db.execute('SELECT COUNT(*) FROM review').fetchone()[0],0)

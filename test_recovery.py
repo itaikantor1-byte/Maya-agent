@@ -14,7 +14,7 @@ class Regression(unittest.TestCase):
         page.get_by_role.return_value.inner_text.return_value="title"
         url="https://maya.tase.co.il/he/reports/1780748"
         doc="https://mayafiles.tase.co.il/file.pdf"
-        with patch.dict(sys.modules,{"playwright":ModuleType("playwright"),"playwright.sync_api":api}), patch.object(main,"discover_attachments",return_value={doc}), patch.object(main,"linked_results",return_value=None), patch.object(main,"latest_financial_report",return_value=None), patch.object(main,"download",return_value={"text":"text"}):
+        with patch.object(main, "api_documents", side_effect=main.BrowserNeeded("fixture")), patch.dict(sys.modules,{"playwright":ModuleType("playwright"),"playwright.sync_api":api}), patch.object(main,"discover_attachments",return_value={doc}), patch.object(main,"linked_results",return_value=None), patch.object(main,"latest_financial_report",return_value=None), patch.object(main,"download",return_value={"text":"text"}):
             meta={}
             self.assertEqual(main.collect_documents(url,meta)[0],[doc])
             self.assertEqual(meta["issuer"],"1894")

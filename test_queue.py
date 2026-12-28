@@ -76,18 +76,18 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.state.db.execute("SELECT status FROM jobs WHERE id='2'").fetchone()[0],'pending')
 
     def test_one_provider_attempt_then_next_route(self):
-        with patch.dict(os.environ, {'MISTRAL_API_KEY':'fake'}), patch.object(main,'analyze',side_effect=main.AnalysisRateLimit('120')) as primary, patch.object(main,'analyze_mistral',return_value={'decision':'not_material'}) as backup:
+        with patch.dict(os.environ, {'OPENROUTER_API_KEY':'fake'}), patch.object(main,'analyze',side_effect=main.AnalysisRateLimit('120')) as primary, patch.object(main,'analyze_chat',return_value={'decision':'not_material'}) as backup:
             with self.assertRaises(main.WorkDeferred):
                 main.route_analysis(self.state,[{'text':'test'}],{},'model','fake')
             backup.assert_not_called()
             result=main.route_analysis(self.state,[{'text':'test'}],{},'model','fake')
             self.assertEqual(result['decision'],'not_material')
-            self.assertEqual(result['provider'],'mistral')
+            self.assertEqual(result['provider'],'openrouter')
             self.assertEqual(primary.call_count,1)
 
     def test_validation_failure_not_reported_as_http_503(self):
         self.state.set('gemini:model_resume', main.time.time()+1000)
-        with patch.dict(os.environ, {'MISTRAL_API_KEY':'fake'}), patch.object(main,'analyze_mistral',side_effect=ValueError('sensitive input must not be logged')):
+        with patch.dict(os.environ, {'OPENROUTER_API_KEY':'fake'}), patch.object(main,'analyze_chat',side_effect=ValueError('sensitive input must not be logged')):
             with self.assertLogs(main.LOG, level='WARNING') as logs:
                 with self.assertRaises(main.WorkDeferred):
                     main.route_analysis(self.state,[{'text':'test'}],{},'model','')
@@ -127,18 +127,18 @@ class QueueTests(unittest.TestCase):
 
     def test_changed_key_clears_only_that_providers_cooldown(self):
         future = str(main.time.time() + 21600)
-        with patch.dict(os.environ, {'MISTRAL_API_KEY': 'old'}):
+        with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'old'}):
             main.reset_changed_credentials(self.state, 'model', 'g')
-        self.state.set('mistral_resume', future)
-        self.state.set('mistral:payload:abc', future)
+        self.state.set('openrouter_resume', future)
+        self.state.set('openrouter:payload:abc', future)
         self.state.set('gemini:model_resume', future)
-        with patch.dict(os.environ, {'MISTRAL_API_KEY': 'old'}):
+        with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'old'}):
             main.reset_changed_credentials(self.state, 'model', 'g')  # unchanged: keep pause
-        self.assertEqual(self.state.get('mistral_resume'), future)
-        with patch.dict(os.environ, {'MISTRAL_API_KEY': 'new'}):
+        self.assertEqual(self.state.get('openrouter_resume'), future)
+        with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'new'}):
             main.reset_changed_credentials(self.state, 'model', 'g')
-        self.assertIsNone(self.state.get('mistral_resume'))
-        self.assertIsNone(self.state.get('mistral:payload:abc'))
+        self.assertIsNone(self.state.get('openrouter_resume'))
+        self.assertIsNone(self.state.get('openrouter:payload:abc'))
         self.assertEqual(self.state.get('gemini:model_resume'), future)
         self.assertNotIn('new', ''.join(v for (v,) in self.state.db.execute('SELECT v FROM meta')))
 

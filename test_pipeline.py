@@ -48,7 +48,7 @@ class PipelineTests(unittest.TestCase):
             browser.assert_not_called()
         self.assertEqual(urls, {"https://mayafiles.tase.co.il/rhtm/1784001-1785000/H1784922.htm",
                                 "https://mayafiles.tase.co.il/rpdf/1784001-1785000/P1784922-00.pdf"})
-        self.assertEqual(context, {"issuer": "715", "title": "דוח רבעון 3 לשנת 2026",
+        self.assertEqual(context, {"issuer": "715", "issuer_name": "אזורים", "published": "", "title": "דוח רבעון 3 לשנת 2026",
                                    "xbrl_url": "https://mayafiles.tase.co.il/xbrl/1784001-1785000/X1784922.xbrl"})
 
     def test_api_failure_falls_back_to_browser(self):
@@ -95,7 +95,8 @@ class PipelineTests(unittest.TestCase):
         self.add_job('6', 'אלביט-שינוי החזקות בעלי עניין')
         parts = [{"text": "המחזיק: הראל השקעות בביטוח ושירותים פיננסיים"}]
         with patch.object(main, 'collect_documents', return_value=(["x"], parts)), \
-                patch.object(main, 'analyze_with_backup', return_value={'decision': 'material', 'importance': 'x'}) as model:
+                patch.object(main, 'analyze_with_backup', return_value={'decision': 'material',
+                    'importance': 'חדש: שינוי במעמד; ביחס לחברה: שינוי בבעלי עניין; השפעה: שינוי החזקה; תנאים: לפי הדיווח הנוכחי'}) as model:
             a, _, _ = main.evaluate(self.state, '6', 'u', 'model', 'key')
             model.assert_called_once()
         self.assertEqual(a['decision'], 'material')

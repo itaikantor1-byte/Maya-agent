@@ -12,9 +12,10 @@ import time
 from datetime import datetime, timezone
 
 import requests
+import quality
 
 LOG = logging.getLogger("maya")
-VERSION = "company-cards-v3"
+VERSION = "company-cards-v4"
 FORMAT = 2  # saved with each card; older cards are rebuilt on the next refresh
 API = "https://maya.tase.co.il/api/v1/companies/"
 FX_URL = "https://www.boi.org.il/PublicApi/GetExchangeRates"
@@ -53,7 +54,7 @@ IMPACT_POLICY += '''
 IMPACT_FIELDS = ("what", "metric", "amount", "amount_high", "scale", "currency", "direction", "timing", "years",
                  "share", "status")
 SCALE = {"one": 1, "thousand": 1e3, "million": 1e6, "billion": 1e9}
-# metric -> baselines it is compared with. Those marked True set the strength; the others only when none of them exists.
+# metric -> primary comparison bases, then fallbacks when the primary basis is absent.
 COMPARE = {
     "revenue": (("revenue", True),),
     "operating_profit": (("operating", True),),
@@ -69,11 +70,19 @@ COMPARE = {
     "backlog": (("backlog", True), ("mature", False), ("revenue", False)),
 }
 FLOW_METRICS = {"revenue": "revenue", "operating_profit": "operating", "net_profit": "net", "cash_flow": "cfo", "expense": "expenses"}
-LEVELS = ((25, "גבוהה מאוד"), (10, "גבוהה"), (5, "בינונית"), (1, "נמוכה"), (0, "זניחה"))
-REVIEW_PCT = 10
+IMPACT_CONTEXT = {
+    "backlog": "תוספת לצבר אינה הכנסה מוכרת; המשמעות תלויה במועדי אספקה, רווחיות וחלק החברה.",
+    "capacity_mw": "הספק חדש אינו ייצור או רווח; יש להבחין בין פיתוח, הקמה והפעלה, ובין חלק חברה להיקף הפרויקט.",
+    "deal_value": "תמורת העסקה אינה רווח; יש לבחון מימון, תרומה לפעילות ותנאים להשלמה.",
+    "debt": "גיוס חוב אינו הפחתת מינוף; המשמעות תלויה בפירעונות, שימוש בתמורה ועלות המימון.",
+    "net_profit": "רווח חד-פעמי אינו רווח ליבה או תזרים בהכרח; יש לבדוק את מקורו ומועד המימוש.",
+    "revenue": "סכום חוזה אינו הכנסה שכבר הוכרה; יש לבחון תקופת ביצוע, תנאים ורווחיות.",
+    "expense": "השפעת ההוצאה תלויה בשאלה אם היא חד-פעמית או חוזרת ובתקופת ההכרה.",
+}
 
 
 def init(db):
+    quality.init(db)
     db.executescript('''
     CREATE TABLE IF NOT EXISTS company_cards(issuer TEXT PRIMARY KEY, name TEXT, updated REAL, tried REAL, payload TEXT);
     CREATE TABLE IF NOT EXISTS card_periods(issuer TEXT, period TEXT, payload TEXT, PRIMARY KEY(issuer, period));
@@ -242,6 +251,47 @@ def refresh_one(state):
         ensure(state.db, row[0], max_age=0)
 
 
+def enrich_one(state, read_sources):
+    """Read an already-known periodic source solely to enrich company memory.
+
+    No model dispatch, report replay, jobs/outbox writes, or provider cost. One
+    report per call, only while the input queue is idle; failures back off a day.
+    """
+    if state.db.execute("SELECT 1 FROM jobs WHERE status='pending' LIMIT 1").fetchone():
+        return
+    rows = state.db.execute(
+        "SELECT c.issuer,c.id,j.subject,c.facts FROM company_reports c JOIN jobs j ON j.id=c.id "
+        "LEFT JOIN card_enrichment e ON e.issuer=c.issuer AND e.rid=c.id "
+        "WHERE j.status='done' AND (j.subject LIKE '%רבעון%' OR j.subject LIKE '%שנתי%' "
+        "OR j.subject LIKE '%תקופתי%' OR j.subject LIKE '%חצי%') "
+        "AND (e.rid IS NULL OR (e.status='unavailable' AND e.tried<?)) "
+        "ORDER BY CAST(c.id AS INTEGER) DESC LIMIT 200", (time.time()-86400,)).fetchall()
+    for issuer, rid, title, encoded in rows:
+        period = report_period(title)
+        if not period:
+            continue
+        state.db.execute("INSERT OR REPLACE INTO card_enrichment VALUES (?,?,?,?,?)",
+                         (issuer, rid, "unavailable", 0, time.time()))
+        state.db.commit()
+        try:
+            index = read_sources(rid, issuer)
+            facts = quality.seed_facts(json.loads(encoded), index)
+            quality.remember(state.db, issuer, rid, facts)
+            # Only independently rechecked current-period group figures may
+            # become automatic denominators. Segment and forecast facts remain separate.
+            text = "\n".join(index.values())
+            save_kpis(state.db, issuer, rid, title, facts, text)
+            with state.db:
+                state.db.execute("UPDATE card_enrichment SET status='checked',facts=? WHERE issuer=? AND rid=?",
+                                 (len(facts), issuer, rid))
+            LOG.info("Company baseline enriched issuer=%s report=%s verified_facts=%d source_pages=%d; no analysis or delivery",
+                     issuer, rid, len(facts), len(index))
+        except Exception as exc:
+            LOG.warning("Company baseline enrichment unavailable issuer=%s report=%s exception=%s",
+                        issuer, rid, type(exc).__name__)
+        return
+
+
 def rates(db):
     """Bank of Israel representative rates to the shekel: {'USD': 3.3, ..., 'date': '2026-12-24'} or {}."""
     row = db.execute("SELECT v FROM meta WHERE k='fx'").fetchone()
@@ -334,14 +384,14 @@ def fact_bases(facts, fx):
         number, currency = _fact_value(value)
         if not number or number <= 0:
             continue
-        group = not re.search(r"מגזר|פרויקט", scope)
+        group = bool(re.search(r"מאוחד|כלל החברה|קבוצ[הת]", scope)) and not re.search(r"מגזר|פרויקט|חברת בת", scope)
         if "ebitda" not in bases and group and re.match(r"EBITDA|אי\.?בי", metric, re.I) and currency in fx \
                 and re.fullmatch(r"(?:שנת |שנתי |FY ?)?(20\d\d)|(20\d\d)-01-01 עד \2-12-31", period.strip()):
             bases["ebitda"] = (number * fx[currency], f"מה-EBITDA ({period.strip()})")
         if "mw" not in bases and group and re.search(r"הספק", metric) and re.search(r"מחובר|פעיל|מניב", metric) \
                 and re.search(r"MW|מגה", value) and not re.search(r"MWh|שעה", value, re.I):
             bases["mw"] = (number, f"מההספק המחובר ({period.strip()})")
-        if "backlog" not in bases and re.search(r"צבר (?:הזמנות|עבודות)", metric) and currency in fx:
+        if "backlog" not in bases and group and re.search(r"צבר (?:הזמנות|עבודות)", metric) and currency in fx:
             bases["backlog"] = (number * fx[currency], f"מצבר ההזמנות ({period.strip()})")
     return bases
 
@@ -387,7 +437,7 @@ def save_kpis(db, issuer, rid, title, facts, text):
         metric, value, when, scope = (BIDI.sub("", str(fact.get(k) or "")).strip() for k in ("metric", "value", "period", "scope"))
         kpi = next((k for k, (_, words) in KPIS.items() if re.match(words, metric, re.I)), None)
         if not kpi or kpi in saved or "%" in value or not re.search(r"מאוחד|קבוצ|כלל החברה", scope) \
-                or re.search(r"תחזית|צפוי|יעד|מגזר|forecast|guidance", metric + when + scope, re.I):
+                or re.search(r"תחזית|צפוי|יעד|מגזר|פרויקט|חברת בת|forecast|guidance", metric + when + scope, re.I):
             continue
         named = _fact_month(when)
         # EBITDA is a full-year figure; the others are balances on the report's date.
@@ -535,13 +585,9 @@ def match_issuer(issuers, subject):
     return max(names, key=lambda i: len(names[i])) if names else ""
 
 
-def level(pct):
-    return next(name for floor, name in LEVELS if pct >= floor)
-
-
 def significant(items):
-    """A verified business effect big enough that 'not material' deserves a second look."""
-    return any(i["pct"] >= REVIEW_PCT and i["metric"] not in ("debt", "dividend") for i in items)
+    """A measured business change needs an explanation, not a universal percent threshold."""
+    return any(i["metric"] not in ("debt", "dividend") for i in items)
 
 
 # ---------- texts ----------
@@ -579,10 +625,10 @@ def impact_text(items, card, fx, standing=None):
         parts = [f"{percent(r['pct'])} {r['label']}" for r in item["ratios"]]
         notes = f" ({', '.join(item['notes'])})" if item["notes"] else ""
         lines.append(f"• {item['what']}: {'−' if item['negative'] else ''}{item['amount']}{notes} ≈ " + ", ".join(parts))
-    top = max(i["pct"] for i in items)
-    lines.append(f"עוצמה ביחס לחברה: {level(top)} ({percent(top)})")
-    if standing:
-        lines.append(f"גדול מ-{standing[0]}% מתוך {standing[1]} אירועים דומים שנמדדו בענף")
+    # A small self-selected sample and fixed percent bands are not an industry
+    # materiality benchmark. Show what the comparison means instead.
+    notes = list(dict.fromkeys(IMPACT_CONTEXT.get(i["metric"], "") for i in items))
+    lines.extend(note for note in notes if note)
     foreign = any(s in i["amount"] for i in items for s in "$€£") or card["currency"] != "ILS"
     rate_date = ".".join(reversed(fx["date"].split("-"))) if foreign and fx.get("date") else ""
     lines.append(f"בסיס: נתוני מאיה ל{card['period_text']}" + (f", שער יציג {rate_date}" if rate_date else ""))
@@ -650,6 +696,8 @@ def card_text(db, issuer, card, facts=(), heading=""):
     """The card itself: background for the model, and the answer to /card."""
     symbol = SYMBOL[card["currency"]]
     lines = [heading or f"🗂️ {card['name']}", " · ".join(x for x in (card["branch"], card["sub_branch"]) if x)]
+    if card.get("about"):
+        lines.append("פעילות החברה: " + card["about"])
     if card.get("market_cap"):
         lines.append(f"שווי שוק: {money(card['market_cap'])}")
     lines.append(f"דוחות אחרונים: {card['period_text']}")
@@ -672,7 +720,7 @@ def card_text(db, issuer, card, facts=(), heading=""):
             extra.append(f"• {fact['metric']}: {fact['value']} ({fact['period']})"[:160])
     if extra:
         lines += ["מדדים מדיווחים קודמים:"] + extra
-    lines += evidence_context(db, issuer)
+    lines.append(quality.context(db, issuer))
     past = history(db, issuer)
     if past:
         lines += ["אירועים שנמדדו ומה קרה מאז (השינוי כולל גם גורמים אחרים):"] + ["• " + x for x in past]
@@ -724,7 +772,7 @@ def status(db):
                               (time.time() - 2 * 86400,)).fetchone()
     return {"cards": total, "fresh": fresh, "events": db.execute("SELECT COUNT(*) FROM card_events").fetchone()[0],
             "reports": db.execute("SELECT COUNT(*) FROM card_reports").fetchone()[0],
-            "kpis": db.execute("SELECT COUNT(*) FROM card_kpis").fetchone()[0]}
+            "kpis": db.execute("SELECT COUNT(*) FROM card_kpis").fetchone()[0], "quality": quality.status(db)}
 
 
 def evidence_context(db, issuer):
