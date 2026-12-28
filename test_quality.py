@@ -62,6 +62,23 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("unsupported_quantity", quality.issues(a, [FACT]))
         self.assertNotIn("unsupported_quantity", quality.issues(dict(ANSWER, summary='סכום 900 מיליון ש"ח'), [FACT]))
 
+    def test_retry_identifies_only_unmatched_values_without_changing_gate(self):
+        a = dict(ANSWER, summary='סכום 900 מיליון ש"ח מהווה 4.6% מהחברה. שוב 4.6%.')
+        unmatched = quality.unsupported_quantities(a, [FACT])
+        self.assertEqual([(str(v), u) for v, u, _ in unmatched], [('4.6', '%')])
+        feedback = quality.review_feedback(quality.issues(a, [FACT]), unmatched)
+        self.assertIn('4.6', feedback)
+        self.assertNotIn('900', feedback)
+        self.assertNotIn('מהחברה', feedback)
+        self.assertIn('unsupported_quantity', feedback)
+
+    def test_base_prompt_does_not_request_arithmetic_the_gate_rejects(self):
+        for forbidden in ('חשב 100 ×', 'מותר לחשב מכפלה', 'ציין איזו הגדרה חישבת',
+                          'אפשר לציין צמצום בהיקף ההפסד', 'נסיון חישוב'):
+            self.assertNotIn(forbidden, main.SYSTEM)
+        self.assertIn('הקוד מאמת ומחשב השוואות', main.SYSTEM)
+        self.assertIn('אין לקבוע not_material רק משום שחסר מכנה', main.SYSTEM)
+
     def test_current_amount_does_not_require_an_invented_financial_period(self):
         source = 'התקבלה הזמנה בסכום 1.36 מיליון דולר עבור מערכת חדשה.'
         a = dict(ANSWER, summary='התקבלה הזמנה בסכום 1.36 מיליון דולר')
@@ -201,6 +218,20 @@ class PublicationTests(unittest.TestCase):
         with patch.object(main,"analyze_with_backup",side_effect=[dict(ANSWER,summary="הזמנה של 700 מיליון דולר"),dict(ANSWER)]):
             with self.assertRaises(main.WorkDeferred):main.evaluate(self.state,"50","unused","f","f")
             self.assertEqual(main.evaluate(self.state,"50","unused","f","f")[0]["decision"],"material")
+
+    def test_review_receives_specific_number_and_legacy_feedback_still_works(self):
+        with patch.object(main, 'analyze_with_backup', side_effect=[
+                dict(ANSWER, summary='הזמנה של 700 מיליון דולר'), dict(ANSWER)]) as model:
+            with self.assertRaises(main.WorkDeferred):
+                main.evaluate(self.state, '50', 'unused', 'f', 'f')
+            feedback = self.state.get('quality_review:50')
+            self.assertIn('700000000', feedback)
+            self.assertIn('USD', feedback)
+            main.evaluate(self.state, '50', 'unused', 'f', 'f')
+            self.assertIn(feedback, '\n'.join(p.get('text', '') for p in model.call_args.args[1]))
+        self.state.set('quality_review:50', 'unsupported_quantity')
+        with patch.object(main, 'analyze_with_backup', return_value=dict(ANSWER)):
+            self.assertEqual(main.evaluate(self.state, '50', 'unused', 'f', 'f')[0]['decision'], 'material')
 
     def test_insurer_title_alone_never_promotes_to_material(self):
         row = self.state.db.execute("SELECT payload FROM document_cache WHERE id='50'").fetchone()

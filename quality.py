@@ -9,7 +9,7 @@ import time
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
-VERSION = "company-quality-v1"
+VERSION = "company-quality-v1.1"
 FACT_FIELDS = ("metric", "value", "period", "scope", "source", "page", "quote")
 EVENT_FIELDS = ("name", "stage", "previous_report", "source", "page", "quote")
 STAGES = {
@@ -293,9 +293,8 @@ def baseline_quantities(card):
     return result
 
 
-def issues(result, verified, historical=(), card=None, partial=False, filing_text=""):
-    """Check central money/percent/capacity claims; never claim full semantic verification."""
-    codes = []
+def unsupported_quantities(result, verified, historical=(), card=None, filing_text=""):
+    """Return unmatched typed values, without copying source or model prose."""
     body = result.get("summary", "") + "\n" + result.get("importance", "")
     allowed = [q for f in list(verified) + list(historical) for q in quantities(f["value"])]
     allowed += baseline_quantities(card)
@@ -304,7 +303,22 @@ def issues(result, verified, historical=(), card=None, partial=False, filing_tex
     # directly to the current filing instead of blocking it or storing invented
     # period/scope metadata. This is numeric traceability, not semantic proof.
     allowed += quantities(filing_text)
-    if any(not contains_quantity(q, allowed) for q in quantities(body)):
+    return list(dict.fromkeys(q for q in quantities(body) if not contains_quantity(q, allowed)))
+
+
+def review_feedback(codes, unmatched=()):
+    # Generated numeric/unit pairs only. Never insert arbitrary output or source
+    # prose as review instructions, and keep the existing one-review budget.
+    details = [{"value": format(v, "f"), "unit": u} for v, u, _ in unmatched[:8]]
+    return ",".join(codes) + ("; מספרים ללא התאמה במקור/בסיס שסופק: " +
+        json.dumps(details, ensure_ascii=False) if details else "")
+
+
+def issues(result, verified, historical=(), card=None, partial=False, filing_text=""):
+    """Check central money/percent/capacity claims; never claim full semantic verification."""
+    codes = []
+    body = result.get("summary", "") + "\n" + result.get("importance", "")
+    if unsupported_quantities(result, verified, historical, card, filing_text):
         codes.append("unsupported_quantity")
     if result.get("decision") == "material":
         if not all(re.search(label + r"\s*[^;\n]{5,}", result.get("importance", ""))
