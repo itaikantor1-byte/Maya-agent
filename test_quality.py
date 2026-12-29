@@ -62,6 +62,49 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("unsupported_quantity", quality.issues(a, [FACT]))
         self.assertNotIn("unsupported_quantity", quality.issues(dict(ANSWER, summary='סכום 900 מיליון ש"ח'), [FACT]))
 
+    def test_reported_english_prefix_amounts_support_hebrew_output(self):
+        # Public source: SEC 1901279/000117891326005899/exhibit_99-1.htm,
+        # 28 Dec 2026. Numeric parser fixture only; no past-job/model replay.
+        source = 'NIS 300 million; NIS 295 million (approximately $88.7 million).'
+        result = dict(ANSWER, summary='גיוס 300 מיליון ש"ח, נטו 295 מיליון ש"ח (88.7 מיליון דולר)')
+        self.assertNotIn('unsupported_quantity', quality.issues(result, [], filing_text=source))
+        for wrong in ('295 מיליון דולר', '88.7 מיליארד דולר', '-88.7 מיליון דולר', '88.7%'):
+            with self.subTest(wrong=wrong):
+                self.assertIn('unsupported_quantity', quality.issues(
+                    dict(ANSWER, summary=wrong), [], filing_text=source))
+
+    def test_prefix_aliases_signs_and_scales_match_exact_suffix_values(self):
+        for source, output in [('US$1,250.50', '1250.50 דולר'), ('usd 1.5 billion', '1500 מיליון דולר'),
+                               ('NIS 295 million', '295 מיליון ש"ח'), ('295 million NIS', '295 מיליון ש"ח'),
+                               ('€12.5 thousand', '12500 אירו'), ('GBP 2 million', '2000000 GBP'),
+                               ('-$12.50', '-12.50 דולר'), ('USD -12.50', '-12.50 דולר')]:
+            with self.subTest(source=source):
+                self.assertTrue(quality.contains_quantity(
+                    quality.quantities(output)[0], quality.quantities(source), exact=True))
+
+    def test_prefix_does_not_infer_bare_table_units_or_foreign_dollar_symbols(self):
+        for source in ('CAD$12.50', 'HK$12.50', 'AUD 12.50', 'Amounts in USD: 12.50',
+                       '$12m', '$12.50%'):
+            with self.subTest(source=source):
+                self.assertEqual(quality.quantities(source), [])
+
+    def test_prefix_suffix_conflicts_are_not_currency_evidence(self):
+        self.assertEqual(quality.quantities('$12 EUR'), [])
+        self.assertEqual(quality.quantities('NIS 12 USD'), [])
+        self.assertEqual(len(quality.quantities('USD 12 dollars')), 1)
+        self.assertEqual(len(quality.quantities('USD 12 USD')), 1)
+
+    def test_prefix_output_still_requires_matching_numeric_evidence(self):
+        for output in ('$13 million', 'NIS 12 million'):
+            self.assertIn('unsupported_quantity', quality.issues(
+                dict(ANSWER, summary=output), [], filing_text='$12 million'))
+        quote = 'Backlog consolidated 2026: USD 12 million.'
+        fact = dict(FACT, metric='Backlog', value='12 מיליון דולר', period='2026',
+                    scope='consolidated', quote=quote)
+        self.assertEqual(quality.verify_facts([fact], {(SOURCE, 'HTML'): quote}), [fact])
+        self.assertEqual(quality.verify_facts([dict(fact, quote=quote.replace('12', '13'))],
+                                            {(SOURCE, 'HTML'): quote}), [])
+
     def test_retry_identifies_only_unmatched_values_without_changing_gate(self):
         a = dict(ANSWER, summary='סכום 900 מיליון ש"ח מהווה 4.6% מהחברה. שוב 4.6%.')
         unmatched = quality.unsupported_quantities(a, [FACT])
