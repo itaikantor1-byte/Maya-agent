@@ -62,6 +62,40 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("unsupported_quantity", quality.issues(a, [FACT]))
         self.assertNotIn("unsupported_quantity", quality.issues(dict(ANSWER, summary='סכום 900 מיליון ש"ח'), [FACT]))
 
+    def test_hebrew_approximation_joiner_is_not_a_negative_sign(self):
+        # Nofar 1791977 failure class; numeric fragments only, no job/model replay.
+        for prefix in ('כ-', 'כ־', 'לכ-', 'בכ-', 'מכ-', 'וכ-', 'ובכ-', 'ולכ-', 'ומכ-', 'כ\u200f-'):
+            for value in ('57 מיליון אירו', '18.86%', '753 מיליון אירו'):
+                with self.subTest(prefix=prefix, value=value):
+                    self.assertEqual(quality.quantities(prefix + value), quality.quantities(value))
+
+    def test_approximation_normalization_preserves_actual_negative_numbers(self):
+        for text in ('-57 מיליון אירו', '−57 מיליון אירו', 'כ−57 מיליון אירו',
+                     'כ-−57 מיליון אירו', 'כ -57 מיליון אירו', 'בערך -57 מיליון אירו'):
+            with self.subTest(text=text):
+                self.assertEqual(quality.quantities(text), quality.quantities('-57 מיליון אירו'))
+                self.assertFalse(quality.contains_quantity(
+                    quality.quantities(text)[0], quality.quantities('57 מיליון אירו')))
+
+    def test_approximate_output_requires_matching_value_currency_and_scale(self):
+        source = '57 מיליון אירו; 18.86%; 753 מיליון אירו'
+        self.assertNotIn('unsupported_quantity', quality.issues(
+            dict(ANSWER, summary='רווח של כ-57 מיליון אירו; החזקה של כ-18.86%; שווי כ-753 מיליון אירו'),
+            [], filing_text=source))
+        for wrong in ('כ-58 מיליון אירו', 'כ-57 מיליון דולר', 'כ-57 מיליארד אירו', '-57 מיליון אירו'):
+            with self.subTest(wrong=wrong):
+                self.assertIn('unsupported_quantity', quality.issues(
+                    dict(ANSWER, summary=wrong), [], filing_text=source))
+
+    def test_approximate_source_fact_keeps_exact_quote_requirement(self):
+        quote = 'רווח הון מאוחד בשנת 2026 צפוי להיות כ-57 מיליון אירו.'
+        fact = dict(FACT, metric='רווח הון', value='57 מיליון אירו', period='2026',
+                    scope='מאוחד', quote=quote)
+        index = {(SOURCE, 'HTML'): quote}
+        self.assertEqual(quality.verify_facts([fact], index), [fact])
+        self.assertEqual(quality.verify_facts([dict(fact, quote=quote.replace('כ-57', '57'))], index), [])
+        self.assertEqual(quality.verify_facts([dict(fact, value='-57 מיליון אירו')], index), [])
+
     def test_reported_english_prefix_amounts_support_hebrew_output(self):
         # Public source: SEC 1901279/000117891326005899/exhibit_99-1.htm,
         # 28 Dec 2026. Numeric parser fixture only; no past-job/model replay.

@@ -9,7 +9,7 @@ import time
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
-VERSION = "company-quality-v1.3"
+VERSION = "company-quality-v1.4"
 FACT_FIELDS = ("metric", "value", "period", "scope", "source", "page", "quote")
 EVENT_FIELDS = ("name", "stage", "previous_report", "source", "page", "quote")
 STAGES = {
@@ -31,8 +31,11 @@ importance של התראה מהותית יכיל ארבעה חלקים קצרי�
 '''
 
 
+DIRECTION_MARKS = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
 def normalized(text):
-    text = re.sub(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", str(text or ""))
+    text = DIRECTION_MARKS.sub("", str(text or ""))
     return " ".join(text.replace("״", '"').replace("׳", "'").replace("־", "-").replace("−", "-").split())
 
 
@@ -78,6 +81,11 @@ ALIASES = {"שח": "ILS", 'ש"ח': "ILS", "ש'ח": "ILS", "₪": "ILS", "שקל�
 
 
 def quantities(text):
+    text = DIRECTION_MARKS.sub("", str(text or ""))
+    # The joiner in Hebrew כ-57 / לכ-18.86% means "approximately", not minus.
+    # Limit this to a standalone approximation prefix and a hyphen/maqaf;
+    # a mathematical minus (U+2212), or a separate signed number, stays negative.
+    text = re.sub(r"(?<!\w)(ו?[בלמ]?כ)[-־](?=\s*\d)", r"\1 ", text)
     text = normalized(text)
     matches = [(m.span(1), m[1], m[2], m[3], "") for m in AMOUNT.finditer(text)]
     matches += [(m.span("number"), m["number"], m["scale"], m["unit"], m["sign"] or "")
