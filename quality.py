@@ -9,7 +9,7 @@ import time
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
-VERSION = "company-quality-v1.1"
+VERSION = "company-quality-v1.2"
 FACT_FIELDS = ("metric", "value", "period", "scope", "source", "page", "quote")
 EVENT_FIELDS = ("name", "stage", "previous_report", "source", "page", "quote")
 STAGES = {
@@ -66,26 +66,41 @@ SCALE = {"": Decimal(1), "אלף": Decimal(1000), "אלפי": Decimal(1000), "מ
          "מיליוני": Decimal(10**6), "מיליארד": Decimal(10**9), "thousand": Decimal(1000),
          "million": Decimal(10**6), "billion": Decimal(10**9)}
 AMOUNT = re.compile(r"(?<![\d.])(" + NUMBER + r")\s*(אלפי|אלף|מיליוני|מיליון|מיליארד|thousand|million|billion)?\s*"
-                    r"(ש[\"']?ח|₪|שקלים|דולר(?:ים)?|\$|USD|ILS|אירו|יורו|€|EUR|GBP|£|MW[h]?|GW[h]?|%|מניות|דירות)(?![A-Za-z])", re.I)
+                    r"(ש[\"']?ח|₪|שקלים|דולר(?:ים)?|US\$|\$|USD|ILS|NIS|אירו|יורו|€|EUR|GBP|£|MW[h]?|GW[h]?|%|מניות|דירות)(?![A-Za-z])", re.I)
+PREFIX_AMOUNT = re.compile(
+    r"(?<![\w.$€£₪-])(?P<sign>-)?(?P<unit>US\$|USD|ILS|NIS|EUR|GBP|\$|€|£|₪)\s*"
+    r"(?P<number>" + NUMBER + r")\s*"
+    r"(?P<scale>אלפי|אלף|מיליוני|מיליון|מיליארד|thousand|million|billion)?"
+    r"(?![\w,]|\.\d)", re.I)
 ALIASES = {"שח": "ILS", 'ש"ח': "ILS", "ש'ח": "ILS", "₪": "ILS", "שקלים": "ILS", "דולר": "USD",
-           "דולרים": "USD", "$": "USD", "אירו": "EUR", "יורו": "EUR", "€": "EUR", "£": "GBP"}
+           "דולרים": "USD", "$": "USD", "US$": "USD", "NIS": "ILS",
+           "אירו": "EUR", "יורו": "EUR", "€": "EUR", "£": "GBP"}
 
 
 def quantities(text):
-    found = []
-    for m in AMOUNT.finditer(normalized(text)):
+    text = normalized(text)
+    matches = [(m.span(1), m[1], m[2], m[3], "") for m in AMOUNT.finditer(text)]
+    matches += [(m.span("number"), m["number"], m["scale"], m["unit"], m["sign"] or "")
+                for m in PREFIX_AMOUNT.finditer(text)]
+    found = {}
+    for span, number, multiplier, raw_unit, sign in matches:
         try:
-            scale = SCALE[m[2].lower() if m[2] else ""]
-            value = Decimal(m[1].replace(",", "")) * scale
-            unit = ALIASES.get(m[3], m[3].upper())
+            if sign and number.startswith("-"):
+                continue
+            scale = SCALE[multiplier.lower() if multiplier else ""]
+            value = Decimal(sign + number.replace(",", "")) * scale
+            unit = ALIASES.get(raw_unit, ALIASES.get(raw_unit.upper(), raw_unit.upper()))
             if unit in ("GW", "GWH"):
                 value, scale, unit = value * 1000, scale * 1000, unit.replace("G", "M", 1)
             # Half of the last displayed digit is an explicit rounding interval.
-            digits = len(m[1].split(".")[1]) if "." in m[1] else 0
-            found.append((value, unit, scale * Decimal(10) ** -digits / 2))
+            digits = len(number.split(".")[1]) if "." in number else 0
+            found.setdefault(span, []).append((value, unit, scale * Decimal(10) ** -digits / 2))
         except (InvalidOperation, KeyError):
             continue
-    return found
+    # A number surrounded by conflicting currencies is not evidence for either.
+    # Identical prefix/suffix notation contributes one quantity only.
+    return [values[-1] for _, values in sorted(found.items())
+            if len({unit for _, unit, _ in values}) == 1]
 
 
 def contains_quantity(wanted, available, exact=False):
