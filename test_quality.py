@@ -117,10 +117,19 @@ class EvidenceTests(unittest.TestCase):
 
     def test_base_prompt_does_not_request_arithmetic_the_gate_rejects(self):
         for forbidden in ('חשב 100 ×', 'מותר לחשב מכפלה', 'ציין איזו הגדרה חישבת',
-                          'אפשר לציין צמצום בהיקף ההפסד', 'נסיון חישוב'):
+                          'אפשר לציין צמצום בהיקף ההפסד', 'נסיון חישוב',
+                          'חשב אחוזים רק ממכנים מאומתים'):
             self.assertNotIn(forbidden, main.SYSTEM)
         self.assertIn('הקוד מאמת ומחשב השוואות', main.SYSTEM)
         self.assertIn('אין לקבוע not_material רק משום שחסר מכנה', main.SYSTEM)
+
+    def test_bond_completion_requires_stage_and_cash_timing_comparison(self):
+        # Regression for observed draft 1791931: equal issue size alone was
+        # treated as a duplicate of a conditional offer. No model/live-job replay.
+        self.assertIn('היקף וריבית שלא השתנו אינם לבדם ראיה לכפילות', main.SYSTEM)
+        self.assertIn('מועד סליקה עתידי אינו ראיה לקבלת מזומן', main.SYSTEM)
+        self.assertIn('אל תקבע שכל השלמה מהותית אוטומטית', main.SYSTEM)
+        self.assertIn('האיסור על התראות תוצאות גיוס הון מניות אינו חל על אג״ח', main.SYSTEM)
 
     def test_current_amount_does_not_require_an_invented_financial_period(self):
         source = 'התקבלה הזמנה בסכום 1.36 מיליון דולר עבור מערכת חדשה.'
