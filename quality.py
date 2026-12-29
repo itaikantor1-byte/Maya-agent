@@ -9,7 +9,7 @@ import time
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
-VERSION = "company-quality-v1.4"
+VERSION = "company-quality-v1.5"
 FACT_FIELDS = ("metric", "value", "period", "scope", "source", "page", "quote")
 EVENT_FIELDS = ("name", "stage", "previous_report", "source", "page", "quote")
 STAGES = {
@@ -71,7 +71,7 @@ SCALE = {"": Decimal(1), "אלף": Decimal(1000), "אלפי": Decimal(1000), "מ
 AMOUNT = re.compile(r"(?<![\d.])(" + NUMBER + r")\s*(אלפי|אלף|מיליוני|מיליון|מיליארד|thousand|million|billion)?\s*"
                     r"(ש[\"']?ח|₪|שקלים|דולר(?:ים)?|US\$|\$|USD|ILS|NIS|אירו|יורו|€|EUR|GBP|£|MW[h]?|GW[h]?|%|מניות|דירות)(?![A-Za-z])", re.I)
 PREFIX_AMOUNT = re.compile(
-    r"(?<![\w.$€£₪-])(?P<sign>-)?(?P<unit>US\$|USD|ILS|NIS|EUR|GBP|\$|€|£|₪)\s*"
+    r"(?<![\w.$€£₪%-])(?P<sign>-)?(?P<unit>US\$|USD|ILS|NIS|EUR|GBP|\$|€|£|₪|%)\s*"
     r"(?P<number>" + NUMBER + r")\s*"
     r"(?P<scale>אלפי|אלף|מיליוני|מיליון|מיליארד|thousand|million|billion)?"
     r"(?![\w,]|\.\d)", re.I)
@@ -82,19 +82,23 @@ ALIASES = {"שח": "ILS", 'ש"ח': "ILS", "ש'ח": "ILS", "₪": "ILS", "שקל�
 
 def quantities(text):
     text = DIRECTION_MARKS.sub("", str(text or ""))
-    # The joiner in Hebrew כ-57 / לכ-18.86% means "approximately", not minus.
-    # Limit this to a standalone approximation prefix and a hyphen/maqaf;
+    # Standalone Hebrew conjunction/preposition joiners are not minus signs:
+    # ו-14,037, מ-2,742, ל-2,740, ב-100%, as well as כ-57 / לכ-18.86%.
+    # Do not remove a hyphen inside a word or before a separately signed number;
     # a mathematical minus (U+2212), or a separate signed number, stays negative.
-    text = re.sub(r"(?<!\w)(ו?[בלמ]?כ)[-־](?=\s*\d)", r"\1 ", text)
+    text = re.sub(r"(?<!\w)(ו?[בלמ]?כ|ו?[בלמ]|ו)[-־](?=\s*\d)", r"\1 ", text)
     text = normalized(text)
     matches = [(m.span(1), m[1], m[2], m[3], "") for m in AMOUNT.finditer(text)]
     matches += [(m.span("number"), m["number"], m["scale"], m["unit"], m["sign"] or "")
-                for m in PREFIX_AMOUNT.finditer(text)]
+                for m in PREFIX_AMOUNT.finditer(text)
+                if not (m["unit"] == "%" and re.search(r"\d\s*$", text[:m.start()]))]
     found = {}
     for span, number, multiplier, raw_unit, sign in matches:
         try:
             if sign and number.startswith("-"):
                 continue
+            if raw_unit == "%" and multiplier:
+                continue  # a scale word never defines percentage points
             scale = SCALE[multiplier.lower() if multiplier else ""]
             value = Decimal(sign + number.replace(",", "")) * scale
             unit = ALIASES.get(raw_unit, ALIASES.get(raw_unit.upper(), raw_unit.upper()))
@@ -122,35 +126,74 @@ def cited_page(fact, index):
     return text if len(normalized(quote)) >= 8 and normalized(quote) in normalized(text) else ""
 
 
-def verify_facts(facts, index):
+def clean_fact_candidates(raw, sources, *, present=True):
+    """Validate the model envelope and report only fixed codes/counts, never prose."""
+    stats = {"field": "missing" if not present else ("array" if isinstance(raw, list) else "invalid_type"),
+             "raw": len(raw) if isinstance(raw, list) else 0,
+             "invalid_shape": 0, "unknown_source": 0, "over_limit": 0}
+    clean = []
+    for fact in raw if isinstance(raw, list) else []:
+        if (not isinstance(fact, dict)
+                or any(not isinstance(fact.get(k), str) or len(fact[k]) > (500 if k == "quote" else 350)
+                       for k in FACT_FIELDS)
+                or any(not fact[k].strip() for k in FACT_FIELDS if k != "page")):
+            stats["invalid_shape"] += 1
+        elif fact["source"] not in sources:
+            stats["unknown_source"] += 1
+        elif len(clean) >= 24:
+            stats["over_limit"] += 1
+        else:
+            clean.append({k: fact[k] for k in FACT_FIELDS})
+    stats["candidates"] = len(clean)
+    return clean, stats
+
+
+def verify_facts(facts, index, diagnostics=None):
     """Keep exact source/page/quote-backed values. A URL alone is not evidence."""
     accepted = []
+    def reject(reason):
+        if diagnostics is not None:
+            diagnostics[reason] = diagnostics.get(reason, 0) + 1
     for raw in facts if isinstance(facts, list) else []:
         if not isinstance(raw, dict):
+            reject("invalid_shape")
             continue
         f = {k: str(raw.get(k) if raw.get(k) is not None else "").strip() for k in FACT_FIELDS}
         if any(not f[k] or len(f[k]) > (500 if k == "quote" else 350) for k in FACT_FIELDS):
+            reject("invalid_shape")
+            continue
+        if (f["source"], f["page"]) not in index:
+            reject("source_page_missing")
             continue
         page = cited_page(f, index)
         if not page:
+            reject("quote_mismatch")
             continue
         words = normalized(f["metric"]).split()
         metric_pattern = r"\s+".join("ה?" + re.escape(w) for w in words)
         if not re.search(metric_pattern, normalized(f["quote"]), re.I):
+            reject("metric_mismatch")
             continue
         values = quantities(f["value"])
         # The source excerpt must itself carry the amount and unit. Header-only
         # table units need an exact excerpt that includes the header, not a guessed currency.
         if not values or not all(contains_quantity(v, quantities(f["quote"]), exact=True) for v in values):
+            reject("value_or_unit_mismatch")
             continue
         period_numbers = re.findall(r"\d+", f["period"])
         if not period_numbers or any(not re.search(r"(?<!\d)0*" + str(int(n)) + r"(?!\d)", f["quote"]) for n in period_numbers):
+            reject("period_mismatch")
             continue
         scope = normalized(f["scope"])
         if scope not in normalized(f["quote"]):
+            reject("scope_mismatch")
             continue
         if f not in accepted:
             accepted.append(f)
+        else:
+            reject("duplicate")
+    if diagnostics is not None:
+        diagnostics["accepted"] = min(24, len(accepted))
     return accepted[:24]
 
 
