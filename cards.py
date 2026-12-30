@@ -518,6 +518,21 @@ def baselines(card, facts, fx, saved=None):
     return {k: v for k, v in result.items() if v}
 
 
+YEAR_WORDS = {1: ("אחת", "אחד"), 2: ("שתי", "שני"), 3: ("שלוש", "שלושה"),
+              4: ("ארבע", "ארבעה"), 5: ("חמש", "חמישה"), 6: ("שש", "שישה"),
+              7: ("שבע", "שבעה"), 8: ("שמונה",), 9: ("תשע", "תשעה"), 10: ("עשר", "עשרה")}
+
+
+def verified_years(years, text):
+    """A duration needs a year unit; a matching date, amount or section is not evidence."""
+    if not years or not 1 <= years <= 100:
+        return False
+    words = [re.escape(f"{years:g}")] + [re.escape(w) for w in YEAR_WORDS.get(years, ())]
+    duration = r"(?<![\w.\-])(?:" + "|".join(words) + r")\s*(?:שנים|שנה|years?)(?!\w)"
+    return bool(re.search(duration, quality.normalized(text), re.I)) or (
+        years == 2 and bool(re.search(r"(?<!\w)שנתיים(?!\w)", text)))
+
+
 def quantify(card, impacts, text, facts, fx, saved=None):
     """Turn the model's pointers into verified percentages. Returns [] when nothing could be verified."""
     if not card or not impacts:
@@ -545,7 +560,11 @@ def quantify(card, impacts, text, facts, fx, saved=None):
             high = 0
         amount = (low + (high or low)) / 2 * scale * (share or 100) / 100
         spread = row["timing"] == "total" and row["metric"] in ("revenue", "operating_profit", "ebitda", "net_profit", "cash_flow", "expense")
-        yearly = amount / years if spread and years and years >= 1 and _spots(years, text) else amount
+        if spread and not verified_years(years, text):
+            # Never silently treat a multi-year total as a single year's flow.
+            LOG.info("Impact comparison unavailable metric=%s reason=unverified_duration", row["metric"])
+            continue
+        yearly = amount / years if spread else amount
         ratios = []
         for base, counts in COMPARE[row["metric"]]:
             if base in bases:
@@ -564,7 +583,7 @@ def quantify(card, impacts, text, facts, fx, saved=None):
         if share:
             notes.append(f"חלק החברה {share:g}%")
         if spread:
-            notes.append(f"בממוצע לשנה על פני {years:g} שנים" if yearly != amount else "סכום לכל התקופה, מול שנה אחת")
+            notes.append(f"ממוצע חשבוני לשנה {money(yearly, unit)} על פני {years:g} שנים; לא תחזית שנתית")
         elif row["timing"] == "annual":
             notes.append("לשנה")
         elif row["metric"] in FLOW_METRICS:
