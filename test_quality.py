@@ -77,6 +77,77 @@ class EvidenceTests(unittest.TestCase):
                 self.assertFalse(quality.contains_quantity(
                     quality.quantities(text)[0], quality.quantities('57 מיליון אירו')))
 
+    def test_hebrew_preposition_and_conjunction_joiners(self):
+        # Numeric fragments observed in 1792141/1792266; no historical job replay.
+        pairs = [('מ-2,742 מניות ל-2,740 מניות', '2,742 מניות; 2,740 מניות'),
+                 ('46,754 מניות ו-14,037 מניות', '46,754 מניות; 14,037 מניות'),
+                 ('ב-100%', '100%')]
+        for source, expected in pairs:
+            with self.subTest(source=source):
+                self.assertEqual(quality.quantities(source), quality.quantities(expected))
+        for prefix in ('ו-', 'ב-', 'ל-', 'מ-', 'וב-', 'ול-', 'ומ-'):
+            for joiner in ('-', '־'):
+                self.assertEqual(quality.quantities(prefix.replace('-', joiner) + '14,037 מניות'),
+                                 quality.quantities('14,037 מניות'))
+        for text in ('ב−100%', 'ב -100%', 'ב-−100%', 'ו--100%', 'שינוי-100%'):
+            self.assertEqual(quality.quantities(text), quality.quantities('-100%'))
+
+    def test_joiner_fix_does_not_bypass_source_value_unit_or_sign(self):
+        source = '14,037 מניות; 100%; 37.5 מיליון ש"ח'
+        answer = dict(ANSWER, summary='ו-14,037 מניות וב-100%; תמורה של 37.5 מיליון ש"ח')
+        self.assertEqual(quality.issues(answer, [], filing_text=source), [])
+        for wrong in ('ו-14,038 מניות', 'ו-14,037 דירות', '-14,037 מניות',
+                      'ב-99%', '37.5 מיליון דולר', '37.5 מיליארד ש"ח'):
+            self.assertIn('unsupported_quantity', quality.issues(
+                dict(ANSWER, summary=wrong), [], filing_text=source))
+
+    def test_rtl_prefix_percent_has_exact_unit_and_sign(self):
+        for source, expected in [('%23.99', '23.99%'), ('% 0', '0%'),
+                                 ('%\u200f 100', '100%'), ('%-2.5', '-2.5%'),
+                                 ('-%2.5', '-2.5%')]:
+            self.assertEqual(quality.quantities(source), quality.quantities(expected))
+        source = 'החזקה %23.99; הון %0; זכויות %100'
+        self.assertEqual(quality.issues(dict(ANSWER, summary='החזקה 23.99%; הון 0%; זכויות 100%'),
+                                        [], filing_text=source), [])
+        for wrong in ('24.99%', '-23.99%', '23.99 דולר'):
+            self.assertIn('unsupported_quantity', quality.issues(
+                dict(ANSWER, summary=wrong), [], filing_text=source))
+        self.assertEqual(quality.quantities('%12 USD'), [])
+        self.assertEqual(quality.quantities('10% 20 מיליון ש"ח'),
+                         quality.quantities('10%; 20 מיליון ש"ח'))
+
+    def test_fact_input_diagnostics_distinguish_absent_invalid_and_filtered(self):
+        for raw, present, field in [([], False, 'missing'), ([], True, 'array'), ('[]', True, 'invalid_type')]:
+            accepted, stats = quality.clean_fact_candidates(raw, {SOURCE}, present=present)
+            self.assertEqual(accepted, [])
+            self.assertEqual(stats['field'], field)
+        raw = [FACT, dict(FACT, quote=''), dict(FACT, source='https://untrusted.test/secret'),
+               dict(FACT, value=900), 'private arbitrary prose']
+        accepted, stats = quality.clean_fact_candidates(raw, {SOURCE})
+        self.assertEqual(accepted, [FACT])
+        self.assertEqual(stats, dict(field='array', raw=5, candidates=1, invalid_shape=3,
+                                     unknown_source=1, over_limit=0))
+        self.assertNotIn('secret', json.dumps(stats))
+        self.assertNotIn('private', json.dumps(stats))
+
+    def test_fact_verification_diagnostics_keep_strict_evidence_requirements(self):
+        variants = [dict(FACT, page='7'), dict(FACT, quote=QUOTE.replace('900','901')),
+                    dict(FACT, metric='הכנסות'), dict(FACT, value='900 מיליון דולר'),
+                    dict(FACT, period='2025'), dict(FACT, scope='פרויקט אלפא')]
+        stats = {}
+        self.assertEqual(quality.verify_facts(variants + [FACT], self.index, stats), [FACT])
+        self.assertEqual(stats, dict(source_page_missing=1, quote_mismatch=1, metric_mismatch=1,
+                                     value_or_unit_mismatch=1, period_mismatch=1, scope_mismatch=1, accepted=1))
+
+    def test_checked_result_retains_raw_counts_but_cannot_accept_model_counters(self):
+        raw = dict(ANSWER, facts=[dict(FACT), dict(FACT, quote='')],
+                   _fact_diagnostics={'raw':999, 'arbitrary':'must not be logged'})
+        result = main.checked_result(raw, [{'text':'מקור: '+SOURCE}, {'text':QUOTE}], {})
+        self.assertEqual(result['facts'], [FACT])
+        self.assertEqual(result['_fact_diagnostics']['raw'], 2)
+        self.assertEqual(result['_fact_diagnostics']['invalid_shape'], 1)
+        self.assertNotIn('arbitrary', result['_fact_diagnostics'])
+
     def test_approximate_output_requires_matching_value_currency_and_scale(self):
         source = '57 מיליון אירו; 18.86%; 753 מיליון אירו'
         self.assertNotIn('unsupported_quantity', quality.issues(
@@ -287,6 +358,27 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(a["decision"],"material")
         self.assertEqual(quality.status(self.state.db)["checks"],1)
         self.assertEqual(self.state.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0],0)
+
+    def test_new_joiner_report_reaches_queue_once_without_network_or_historical_replay(self):
+        source = 'הון: %100; תמורה של 37.5 מיליון ש"ח; הקצאה של 14,037 מניות.'
+        parts = [{'text':'מקור: '+SOURCE}, {'text':source}]
+        cache = dict(docs=[SOURCE], parts=parts, context={}, compacted=True)
+        self.state.db.execute("UPDATE document_cache SET payload=? WHERE id='50'", (json.dumps(cache),))
+        self.state.db.execute("INSERT INTO jobs(id,subject,status) VALUES ('49','ישן','unverified')")
+        self.state.db.commit()
+        draft = dict(ANSWER, summary='החברה מחזיקה ב-100%; תמורה של 37.5 מיליון ש"ח ו-14,037 מניות')
+        def response(*args):
+            return main.checked_result(dict(draft), parts, {})
+        with patch.object(main, 'analyze_with_backup', side_effect=response) as model:
+            main.process(self.state, 'fixture', 'fixture')
+            main.process(self.state, 'fixture', 'fixture')
+        self.assertEqual(model.call_count, 1)
+        self.assertEqual(self.state.db.execute("SELECT status FROM jobs WHERE id='50'").fetchone()[0], 'done')
+        self.assertEqual(self.state.db.execute("SELECT status FROM jobs WHERE id='49'").fetchone()[0], 'unverified')
+        self.assertEqual(self.state.db.execute("SELECT COUNT(*) FROM outbox WHERE id='50'").fetchone()[0], 1)
+        self.assertIsNone(self.state.get('quality_review:50'))
+        saved = self.state.db.execute("SELECT analysis FROM jobs WHERE id='50'").fetchone()[0]
+        self.assertNotIn('_fact_diagnostics', saved)
 
     def test_failed_check_gets_one_review_then_unverified_without_outbox(self):
         bad=dict(ANSWER,summary="הזמנה של 700 מיליון דולר")

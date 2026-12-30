@@ -669,7 +669,7 @@ SYSTEM = '''בקרת יחידות וחשבון: שער באגורות אינו �
 החזר JSON בלבד: decision (material/not_material/unknown/duplicate), duplicate_of (מזהה או מחרוזת ריקה),
 company, title, reported_at, summary (תקציר נאמן, לא ציטוט), importance (2–4 משפטים קצרים: מה השתנה, גודלו ביחס לחברה, איך הוא משפיע והתנאי העיקרי),
 impact (חיובי/שלילי/מעורב/לא ניתן לקבוע), confidence (גבוהה/בינונית/נמוכה), missing.
-כל השדות מחרוזות, בעברית פרט לשדות הסיווג. סכום שדות הטקסט עד 2700 תווים; הקצה לפחות מחצית מההסבר המהותי לשדה importance.
+שדות הסיווג והתיאור לעיל הם מחרוזות, בעברית פרט לשדות הסיווג. facts ו-impacts הם מערכים של אובייקטים לפי הסכמות בהמשך, ו-event הוא אובייקט אם יש ראיה; אין להחזיר אותם כמחרוזת JSON. כאשר אין עובדות עם אסמכתאות החזר facts כמערך ריק. סכום שדות הטקסט עד 2700 תווים; הקצה לפחות מחצית מההסבר המהותי לשדה importance.
 בשדה importance הסבר את מנגנון ההשפעה על החברה ולא רק חזור על פרטי העסקה.
 בקרת שרשרת החזקות לפני ניסוח: לכל אחוז זהה בנפרד מחזיק, נכס מוחזק, תאריך, החזקה ישירה/עקיפה ומצב נוכחי/מותנה בהשלמת עסקה. קרא את הערות השוליים וקשר את האחוז לישות הנקובה במקור, לא אוטומטית לחברה המדווחת. שמור שיוך זה עקבי בתקציר, בנימוק ובמידע החסר. החזקה של חברה בת אינה אחוז ההחזקה האפקטיבי של החברה האם. הצג את שיעורי ההחזקה המדווחים בכל חוליה בנפרד; אל תחשב מכפלה בטקסט. אם חלק האם האפקטיבי אינו מדווח, ציין שאינו מדווח. לדוגמה בלבד: שיעור של חברה בת בנכס אינו שיעור ההחזקה האפקטיבי של האם. אין להציג החזקה עתידית כקיימת ואין לסמן שיעור שפורסם כחסר.
 בקרת אסמכתאות בהחזקות: המילים "שוב", "מחדש", "שבה" או "חזרה" ביחס למעמד בעל עניין מותרות רק כאשר מקור היסטורי מזוהה בקלט מאמת מעמד קודם והפסקתו; ציין את המקור והתאריך. טופס "נעשה בעל עניין" לבדו אינו מוכיח חזרה למעמד קודם. ללא אסמכתה כתוב "הפכה לבעלת עניין", בלי להסיק אם זו הפעם הראשונה. הבחֵן בין שיעור נוכחי לשיעור קודם ובין מדווח למחושב. אין לחשב שיעור קודם מכמות, יתרה ושיעור נוכחי מעוגל בטקסט; אם השיעור הקודם אינו מדווח, ציין זאת. אין להסיק שינוי מעמד מיתרת פתיחה אפס. החל כללים אלה בעקביות בכותרת, בתקציר ובנימוק.
@@ -834,9 +834,10 @@ def check_adjustment_numbers(result, parts):
 def checked_result(a, parts, previous):
     if not isinstance(a, dict):
         raise ValueError("invalid result")
-    fact_fields = quality.FACT_FIELDS
-    sources = {p["text"].removeprefix("מקור: ") for p in parts if p.get("text", "").startswith("מקור: ")}
+    sources = {p["text"].removeprefix("מקור: ").strip() for p in parts if p.get("text", "").startswith("מקור: ")}
+    facts_present = "facts" in a
     facts = a.pop("facts", [])
+    a.pop("_fact_diagnostics", None)  # local counters cannot be supplied by a model
     assessment = a.pop("economic_assessment", "")
     impacts = a.pop("impacts", [])
     event = a.pop("event", None)
@@ -844,10 +845,7 @@ def checked_result(a, parts, previous):
     check_adjustment_numbers(a, parts)
     if economics.assessment_valid(assessment):
         a["economic_assessment"] = assessment
-    a["facts"] = [f for f in facts if isinstance(f, dict)
-                  and all(isinstance(f.get(k), str) and len(f[k]) <= (500 if k == "quote" else 350) for k in fact_fields)
-                  and all(f[k].strip() for k in fact_fields if k != "page")
-                  and f["source"] in sources][:24] if isinstance(facts, list) else []
+    a["facts"], a["_fact_diagnostics"] = quality.clean_fact_candidates(facts, sources, present=facts_present)
     a["impacts"] = cards.clean(impacts)
     if isinstance(event, dict):
         a["event"] = {k: str(event.get(k) or "")[:500] for k in quality.EVENT_FIELDS}
@@ -1694,8 +1692,12 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
         raise
     except Exception as exc:
         raise AnalysisFailure("analysis request failed") from exc
-    supplied_fact_count = len(a.get("facts", []))
-    a["facts"] = quality.verify_facts(a.get("facts", []), source_index)
+    fact_input = a.pop("_fact_diagnostics", {})
+    supplied_fact_count = fact_input.get("raw", len(a.get("facts", [])))
+    fact_rejections = {}
+    a["facts"] = quality.verify_facts(a.get("facts", []), source_index, fact_rejections)
+    LOG.info("Report %s fact_diagnostics input=%s verification=%s", rid,
+             json.dumps(fact_input, sort_keys=True), json.dumps(fact_rejections, sort_keys=True))
     event = quality.verify_event(a.pop("event", None), source_index)
     fx = cards.rates(state.db) if card else {}
     measured = cards.quantify(card, a.pop("impacts", []), filing_text, facts, fx,
