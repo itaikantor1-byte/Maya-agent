@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import extract
 import main
+import quality
 
 # Trimmed from Maya report 1784922 (Azorim Q3 2026).
 XBRL = '''<?xml version="1.0" encoding="utf-8"?>
@@ -62,6 +63,50 @@ class SectorTests(unittest.TestCase):
         self.assertTrue(extract.KEY_TERMS.search("צמיחה בחנויות זהות"))
         self.assertTrue(extract.KEY_TERMS.search("ARPU"))
         self.assertTrue(extract.KEY_TERMS.search("צבירה נטו בפנסיה"))
+
+
+class UnitCommaTests(unittest.TestCase):
+    def test_layout_corroborates_displaced_share_comma(self):
+        plain = '255,000  ,מניות שתנבענה ממימוש אופציות'
+        for layout in ('תוינמ                 255,000', '255,000  מניות'):
+            fixed = extract.restore_displaced_unit_commas(plain, layout)
+            self.assertEqual(fixed, '255,000 מניות שתנבענה ממימוש אופציות')
+            self.assertEqual(quality.quantities(fixed)[0][:2], (255000, 'מניות'))
+
+    def test_missing_wrong_or_ambiguous_layout_preserves_evidence(self):
+        plain = '255,000  ,מניות שתנבענה ממימוש אופציות'
+        for layout in ('', 'תוינמ 255,001', 'תוריד 255,000', 'תוינמ\n255,000',
+                       'תוינמ 255,000\nתוינמ 255,000', 'תוינמ -255,000',
+                       'תוינמ 1,255,000', 'תוינמ 255,000.5'):
+            self.assertEqual(extract.restore_displaced_unit_commas(plain, layout), plain)
+
+    def test_signed_count_and_normal_comma_unchanged(self):
+        self.assertEqual(extract.restore_displaced_unit_commas('-255,000 ,מניות', 'תוינמ -255,000'),
+                         '-255,000 מניות')
+        for plain in ('255,000 מניות', '255,000,מניות', '255,000 ,מיליון ש"ח'):
+            self.assertEqual(extract.restore_displaced_unit_commas(plain, 'תוינמ 255,000'), plain)
+
+    def test_pdf_compaction_and_numeric_gate_keep_confirmed_count(self):
+        source = 'https://mayafiles.tase.co.il/reports/1792001-1793000/E1792269.pdf'
+        plain = '255,000  ,מניות שתנבענה ממימוש אופציות (לא רשומות) שתוקצינה לנאמן עבור מנכ"ל החברה.'
+        page = Mock()
+        page.extract_text.side_effect = lambda **kw: 'תוינמ 255,000' if kw else plain
+        reader = Mock(pages=[page])
+        with patch('pypdf.PdfReader', return_value=reader):
+            parts, note = extract.compact_parts([{'text': 'מקור: ' + source}, fake_pdf(['test'])])
+        index = quality.pages(parts)
+        self.assertIn('255,000 מניות', index[source, '1'])
+        self.assertEqual(quality.unsupported_quantities({'summary':'יוקצו 255,000 מניות'}, [],
+                         filing_text=index[source, '1']), [])
+        self.assertTrue(quality.unsupported_quantities({'summary':'יוקצו 255,001 מניות'}, [],
+                        filing_text=index[source, '1']))
+
+    def test_layout_failure_keeps_plain_text(self):
+        plain = '255,000  ,מניות שתנבענה ממימוש אופציות עבור מנכ"ל החברה בתנאים המפורטים בדוח.'
+        page = Mock()
+        page.extract_text.side_effect = [plain, ValueError('layout unavailable')]
+        with patch('pypdf.PdfReader', return_value=Mock(pages=[page])):
+            self.assertEqual(extract.pdf_pages(fake_pdf(['test'])), [plain])
 
 
 class XbrlTests(unittest.TestCase):

@@ -134,6 +134,27 @@ class CardTests(unittest.TestCase):
         items = cards.quantify(cards.build(financials(fields), DETAILS), [impact(amount_high="")], '630 מיליון ש"ח', [], FX)
         self.assertEqual([r["base"] for r in items[0]["ratios"]], ["equity"])
 
+    def test_spelled_duration_uses_average_not_total_against_annual_revenue(self):
+        # Meshek 1792353: the PDF states the duration in Hebrew words.
+        text = 'תקופת האספקה תימשך שבע שנים. ההכנסה לאורך כל תקופת ההסכם נאמדת בכ-84 מיליון ש"ח.'
+        item = self.one(text, metric='revenue', amount='84', amount_high='', timing='total', years='7')
+        self.assertAlmostEqual(item['pct'], 12 / 7729 * 100, places=2)
+        self.assertIn('ממוצע חשבוני לשנה 12 מיליון ₪ על פני 7 שנים; לא תחזית שנתית', item['notes'])
+        self.assertIn('84 מיליון ₪', item['amount'])
+
+    def test_multi_year_flow_without_proven_year_unit_has_no_ratio(self):
+        for suffix in ('סעיף 7', 'ביום 7 בינואר', 'מחיר 7 ש"ח', 'לשש שנים', ''):
+            self.assertIsNone(self.one('84 מיליון ש"ח ' + suffix, metric='revenue', amount='84',
+                                      amount_high='', timing='total', years='7'))
+        self.assertIsNone(self.one('84 מיליון ש"ח לשבע שנים', metric='revenue', amount='84',
+                                  amount_high='', timing='total', years=''))
+
+    def test_duration_units_numbers_and_boundaries(self):
+        for years, text in ((7, '7 שנים'), (7, 'שבע שנים'), (2, 'שנתיים'), (10, '10 years')):
+            self.assertTrue(cards.verified_years(years, text))
+        for years, text in ((7, '17 שנים'), (7, '0.7 שנים'), (7, '-7 שנים'), (7, '7 חודשים'), (None, '7 שנים')):
+            self.assertFalse(cards.verified_years(years, text))
+
     def test_cited_facts_give_ebitda_and_capacity(self):
         facts = [{"metric": "EBITDA", "value": '900 מיליון ש"ח', "period": "תחזית 2027", "scope": "מאוחד"},
                  {"metric": "EBITDA", "value": '200 מיליון ש"ח', "period": "רבעון 3 2026", "scope": "מאוחד"},

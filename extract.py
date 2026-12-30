@@ -134,6 +134,28 @@ def restore_split_percentages(text, layout):
     return re.sub(r"(?<![\d.])%([0-9]+)([0-9])\.(?![0-9])", replace, text)
 
 
+DISPLACED_UNIT_COMMA = re.compile(r"(?<![\w.,+\-])(-?\d+(?:,\d{3})*)\s+,(מניות|דירות)\b")
+
+
+def restore_displaced_unit_commas(text, layout):
+    """Join a count and its unit only when a unique layout token corroborates it.
+
+    RTL plain extraction can move the comma after 'shares' before that word.
+    Do not relax numeric validation or infer a unit from another table row.
+    """
+    def replace(match):
+        number, unit = match.groups()
+        token = r"(?<![\w.,+\-])" + re.escape(number) + r"(?![\d.,])"
+        if len(re.findall(token, layout)) != 1:
+            return match[0]
+        label = r"(?:" + re.escape(unit) + "|" + re.escape(unit[::-1]) + r")"
+        adjacent = token + r"[ \t]+,?" + label + r"\b|\b" + label + r"[ \t]+" + token
+        if not re.search(adjacent, layout):
+            return match[0]
+        return number + " " + unit
+    return DISPLACED_UNIT_COMMA.sub(replace, text)
+
+
 def pdf_pages(part):
     """Text of every PDF page, or None when the PDF cannot be read as text (scanned)."""
     from pypdf import PdfReader
@@ -142,10 +164,11 @@ def pdf_pages(part):
         pages = []
         for page in reader.pages:
             text = page.extract_text() or ""
-            if re.search(r"%[0-9]{2,}\.(?![0-9])", text):
+            if re.search(r"%[0-9]{2,}\.(?![0-9])", text) or DISPLACED_UNIT_COMMA.search(text):
                 try:
                     layout = page.extract_text(extraction_mode="layout") or ""
                     text = restore_split_percentages(text, layout)
+                    text = restore_displaced_unit_commas(text, layout)
                 except Exception:
                     # Preserve original evidence if the corroborating view fails.
                     pass

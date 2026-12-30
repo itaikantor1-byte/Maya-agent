@@ -9,7 +9,7 @@ import time
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
-VERSION = "company-quality-v1.5"
+VERSION = "company-quality-v1.6"
 FACT_FIELDS = ("metric", "value", "period", "scope", "source", "page", "quote")
 EVENT_FIELDS = ("name", "stage", "previous_report", "source", "page", "quote")
 STAGES = {
@@ -23,6 +23,7 @@ STAGES = {
 }
 POLICY = '''
 בקרת איכות וקשר לחברה:
+בשדות source של facts ו-event העתק את כתובת ה-URL המלאה והמדויקת משורת "מקור: " של המסמך בקלט, ללא המילה מקור, ללא שם קובץ בלבד וללא כתובת אתר המופיעה בתוך הדוח. quote יועתק מאותו מסמך ו-page מאותו עמוד. מקור שלא נכלל בקלט אינו קביל.
 ב-facts כלול עד 20 עובדות מספריות מרכזיות מהמקור הנוכחי, לרבות נתוני השוואה, ועוד 3–5 מדדים ענפיים אם פורסמו. לכל עובדה השדות metric,value,period,scope,source,page,quote. quote הוא קטע קצר ומדויק מהמקור (עד 500 תווים), לא הסבר שלך. page הוא מספר עמוד PDF לפי הסימון בקלט, או HTML במסמך HTML. יש לשמר את כותרות הטבלה הקובעות יחידות ותקופה. אל תמציא ציטוט. שמור נתונים של מגזר/פרויקט בנפרד מהמאוחד. תחזית תסומן בשם המדד ובתקופת יעד.
 כל סכום, שיעור והספק מרכזיים בתקציר ובנימוק חייבים להיתמך בעובדה מצוטטת או בנתון הבסיס הרשמי שסופק. אל תחשב אחוזי גודל או צמיחה בטקסט: הקוד מחשב השוואות כאשר יש בסיס עקבי. אחוז שפורסם במקור מותר עם עובדה מצוטטת. אין להמיר מטבע בטקסט או להשתמש בנתון היסטורי כאילו הוא חדש. נתון שלא ניתן לאמת יושמט מהקביעה ויצוין כחסר אם דרוש להבנתה.
 importance של התראה מהותית יכיל ארבעה חלקים קצרים עם התוויות: חדש: מה נוסף לעומת המידע הקודם; ביחס לחברה: מדד ההשוואה הרלוונטי או החסר; השפעה: מנגנון אפשרי על פעילות/רווח/תזרים והטווח בזמן; תנאים: מה טרם הושלם והסיכון העיקרי. אלו עובדות ומסקנות ציבוריות עם אסמכתאות, לא תהליך חשיבה. אין להסתפק ב"עסקה משמעותית" או בכותרת. אין להסיק מהותיות מסף אחוזים אוניברסלי.
@@ -377,7 +378,10 @@ def review_feedback(codes, unmatched=()):
     # prose as review instructions, and keep the existing one-review budget.
     details = [{"value": format(v, "f"), "unit": u} for v, u, _ in unmatched[:8]]
     return ",".join(codes) + ("; מספרים ללא התאמה במקור/בסיס שסופק: " +
-        json.dumps(details, ensure_ascii=False) if details else "")
+        json.dumps(details, ensure_ascii=False) +
+        "; גם מספר שחושב נכון, כגון חלוקת הכנסות כוללות במספר שנים, אינו נתון מדווח. "
+        "השמט אותו מהתקציר והנימוק; כלול ב-impacts את הסכום הכולל ומשך ההסכם בלבד, והקוד יחשב בנפרד."
+        if details else "")
 
 
 def issues(result, verified, historical=(), card=None, partial=False, filing_text=""):
