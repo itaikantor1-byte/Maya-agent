@@ -3,6 +3,86 @@ import base64
 import io
 import re
 import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
+
+
+class IxbrlText(HTMLParser):
+    """Read text and known stl_view page boundaries without building a DOM.
+
+    The page numbers are physical document order, not inferred printed labels.
+    Unknown/unbalanced layouts fail closed instead of losing visible text.
+    """
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.hidden = []
+        self.depth = 0
+        self.page_depth = None
+        self.pages = []
+        self.outside = []
+        self.chars = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "div":
+            self.depth += 1
+            if self.depth > 128:
+                raise ValueError("iXBRL nesting limit")
+        if tag in {"script", "style", "nav", "ix:header"}:
+            self.hidden.append(tag)
+        if self.hidden:
+            return
+        attrs = dict(attrs)
+        if tag == "div" and "stl_view" in (attrs.get("class") or "").split():
+            if self.page_depth is not None or len(self.pages) >= 600:
+                raise ValueError("iXBRL page boundaries invalid")
+            self.page_depth = self.depth
+            self.pages.append([])
+        if tag == "input" and (attrs.get("type") or "text").lower() == "text":
+            self.handle_data(attrs.get("value") or "")
+
+    def handle_endtag(self, tag):
+        if self.hidden and tag == self.hidden[-1]:
+            self.hidden.pop()
+        if tag == "div":
+            if self.page_depth == self.depth:
+                self.page_depth = None
+            self.depth -= 1
+            if self.depth < 0:
+                raise ValueError("iXBRL page boundaries invalid")
+
+    def handle_data(self, value):
+        if self.hidden or not value.strip():
+            return
+        value = value.strip()
+        self.chars += len(value) + 1
+        if self.chars > 1200000:
+            raise ValueError("HTML exceeds context limit")
+        (self.pages[-1] if self.page_depth is not None else self.outside).append(value)
+
+    def result(self):
+        if self.hidden or self.depth or self.page_depth is not None:
+            raise ValueError("iXBRL page boundaries invalid")
+        if self.pages:
+            if self.outside:
+                raise ValueError("iXBRL page boundaries incomplete")
+            pages = ["\n".join(page) for page in self.pages]
+            return {"_text_pages": pages}
+        text = "\n".join(self.outside)
+        if len(text) > 300000:
+            raise ValueError("HTML exceeds context limit")
+        return {"text": text}
+
+
+def ixbrl_part(data):
+    # Drop embedded image payloads, not visible text, numeric tags or footnotes.
+    data = re.sub(rb'''(?i)\b(?:src|href)\s*=\s*(["'])data:image/[^"']*\1''', b'src=""', data)
+    parser = IxbrlText()
+    parser.feed(data.decode("utf-8-sig"))
+    parser.close()
+    result = parser.result()
+    text = result.get("text", "") or "\n".join(result.get("_text_pages", []))
+    if len(text) < 150 or any(s in text.lower() for s in ("access denied", "verify you are human")):
+        raise ValueError("unreadable HTML")
+    return result
 
 # ifrs-full element -> Hebrew label. Order is the order shown in alerts.
 XBRL_FIELDS = [
@@ -157,7 +237,9 @@ def restore_displaced_unit_commas(text, layout):
 
 
 def pdf_pages(part):
-    """Text of every PDF page, or None when the PDF cannot be read as text (scanned)."""
+    """Text of every extracted iXBRL/PDF page; None for unreadable/scanned PDFs."""
+    if "_text_pages" in part:
+        return part["_text_pages"]
     from pypdf import PdfReader
     try:
         reader = PdfReader(io.BytesIO(base64.b64decode(part["inlineData"]["data"])))
@@ -198,8 +280,8 @@ def first_pages_pdf(part, count):
 def compact_parts(parts, budget=60000, scanned_pages=20):
     """Text-first view of the documents within a character budget.
 
-    Keeps every "מקור:" line (used to validate cited facts), all HTML text, the opening pages of
-    each PDF and then the pages with the most financial key terms, in document order.
+    Keeps source lines, short HTML, opening pages and then financial key pages.
+    iXBRL pages use the same ranking and explicit coverage note as PDF pages.
     Returns (parts, note) where note says how much was left out.
     """
     blocks = []   # (source, page_or_None, text)
@@ -243,10 +325,16 @@ def compact_parts(parts, budget=60000, scanned_pages=20):
                     key=page_rank)
     for i in ranked:
         take(i)
+    truncated_html = 0
     for i, (_, page, text) in enumerate(blocks):
         if page is None and i not in chosen:
+            available = max(0, budget - used)
+            truncated_html += 1
+            if not available:
+                continue
             chosen.add(i)
-            blocks[i] = (blocks[i][0], None, text[:max(2000, budget - used)])
+            blocks[i] = (blocks[i][0], None, text[:available])
+            used += len(blocks[i][2])
     out, last = [], None
     for i, (src, page, text) in enumerate(blocks):
         if i not in chosen:
@@ -260,8 +348,10 @@ def compact_parts(parts, budget=60000, scanned_pages=20):
     kept_pages = sum(1 for i in chosen if blocks[i][1])
     note = ""
     if kept_pages < total_pages:
-        note = (f"הערה: הוצגו {kept_pages} מתוך {total_pages} עמודי PDF, שנבחרו לפי רלוונטיות פיננסית. "
+        note = (f"הערה: הוצגו {kept_pages} מתוך {total_pages} עמודי מסמכי PDF/iXBRL, שנבחרו לפי רלוונטיות פיננסית. "
                 "אם נתון חסר ייתכן שהוא בעמוד שלא הוצג: כתוב שהוא לא נמצא בקטעים שהוצגו ואל תסיק שאינו קיים.")
+    if truncated_html:
+        note += f" הערה: {truncated_html} קטעי HTML קוצרו או לא הוצגו בגלל תקציב הקלט; אין להסיק שלא קיים בהם מידע נוסף."
     if scanned:
         note += f" {len(scanned)} מסמכים סרוקים הוצגו כתמונה ({scanned_pages} עמודים ראשונים לכל היותר)."
     return out, note.strip()
