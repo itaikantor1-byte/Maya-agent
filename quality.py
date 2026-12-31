@@ -9,7 +9,7 @@ import time
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
-VERSION = "company-quality-v1.6"
+VERSION = "company-quality-v1.7"
 FACT_FIELDS = ("metric", "value", "period", "scope", "source", "page", "quote")
 EVENT_FIELDS = ("name", "stage", "previous_report", "source", "page", "quote")
 STAGES = {
@@ -76,6 +76,10 @@ PREFIX_AMOUNT = re.compile(
     r"(?P<number>" + NUMBER + r")\s*"
     r"(?P<scale>אלפי|אלף|מיליוני|מיליון|מיליארד|thousand|million|billion)?"
     r"(?![\w,]|\.\d)", re.I)
+PREFIX_RANGE = re.compile(
+    r"(?<![\w.$€£₪%+\-])(?P<unit>US\$|USD|ILS|NIS|EUR|GBP|\$|€|£|₪)\s*"
+    r"(?P<low>\d[\d,]*(?:\.\d+)?)[\-–](?P<high>\d[\d,]*(?:\.\d+)?)\s+"
+    r"(?P<scale>אלפי|אלף|מיליוני|מיליון|מיליארד|thousand|million|billion)\b", re.I)
 ALIASES = {"שח": "ILS", 'ש"ח': "ILS", "ש'ח": "ILS", "₪": "ILS", "שקלים": "ILS", "דולר": "USD",
            "דולרים": "USD", "$": "USD", "US$": "USD", "NIS": "ILS",
            "אירו": "EUR", "יורו": "EUR", "€": "EUR", "£": "GBP"}
@@ -84,15 +88,27 @@ ALIASES = {"שח": "ILS", 'ש"ח': "ILS", "ש'ח": "ILS", "₪": "ILS", "שקל�
 def quantities(text):
     text = DIRECTION_MARKS.sub("", str(text or ""))
     # Standalone Hebrew conjunction/preposition joiners are not minus signs:
-    # ו-14,037, מ-2,742, ל-2,740, ב-100%, as well as כ-57 / לכ-18.86%.
+    # ו-14,037, מ-2,742, ל-2,740, ב-100%, ש-50%, as well as כ-57 / לכ-18.86%.
     # Do not remove a hyphen inside a word or before a separately signed number;
     # a mathematical minus (U+2212), or a separate signed number, stays negative.
-    text = re.sub(r"(?<!\w)(ו?[בלמ]?כ|ו?[בלמ]|ו)[-־](?=\s*\d)", r"\1 ", text)
+    text = re.sub(r"(?<!\w)(ו?[בלמ]?כ|ו?[בלמ]|ו|ש)[-־](?=\s*\d)", r"\1 ", text)
     text = normalized(text)
     matches = [(m.span(1), m[1], m[2], m[3], "") for m in AMOUNT.finditer(text)]
     matches += [(m.span("number"), m["number"], m["scale"], m["unit"], m["sign"] or "")
                 for m in PREFIX_AMOUNT.finditer(text)
                 if not (m["unit"] == "%" and re.search(r"\d\s*$", text[:m.start()]))]
+    # Explicit currency-prefixed, scaled ranges: €72-76 million. The scale
+    # belongs to both endpoints. Do not treat a bare signed number as a range.
+    for m in PREFIX_RANGE.finditer(text):
+        try:
+            if Decimal(m["low"].replace(",", "")) > Decimal(m["high"].replace(",", "")):
+                continue
+        except InvalidOperation:
+            continue
+        if re.match(r"\s*(?:US\$|USD|ILS|NIS|EUR|GBP|\$|€|£|₪|ש[\"']?ח|אירו|דולר)", text[m.end():], re.I):
+            continue  # ambiguous/doubly specified currency stays unverified
+        matches = [entry for entry in matches if not (m.start() <= entry[0][0] < m.end())]
+        matches.extend((m.span(k), m[k], m["scale"], m["unit"], "") for k in ("low", "high"))
     found = {}
     for span, number, multiplier, raw_unit, sign in matches:
         try:
