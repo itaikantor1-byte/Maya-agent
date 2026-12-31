@@ -101,6 +101,15 @@ class EvidenceTests(unittest.TestCase):
             self.assertIn('unsupported_quantity', quality.issues(
                 dict(ANSWER, summary=wrong), [], filing_text=source))
 
+    def test_relative_clause_joiner_in_hagag_source(self):
+        source = 'הד מאסטר בע"מ, ש-50% מהונה מוחזקים על ידי החברה הבת'
+        self.assertEqual(quality.quantities(source), quality.quantities('50%'))
+        self.assertEqual(quality.unsupported_quantities({'summary':'החזקה של 50%'}, [], filing_text=source), [])
+        for value in ('-50%', '49%', '50 מיליון ש"ח'):
+            self.assertTrue(quality.unsupported_quantities({'summary':value}, [], filing_text=source))
+        for value in ('ש -50%', 'ש-−50%', 'שינוי-50%'):
+            self.assertEqual(quality.quantities(value), quality.quantities('-50%'))
+
     def test_rtl_prefix_percent_has_exact_unit_and_sign(self):
         for source, expected in [('%23.99', '23.99%'), ('% 0', '0%'),
                                  ('%\u200f 100', '100%'), ('%-2.5', '-2.5%'),
@@ -219,6 +228,25 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn('900', feedback)
         self.assertNotIn('מהחברה', feedback)
         self.assertIn('unsupported_quantity', feedback)
+
+    def test_enlight_currency_prefixed_range_uses_scale_on_both_endpoints(self):
+        # Exact numeric notation from 1792765, page 2; no job/model replay.
+        for source, expected in [('€72-76 million', '72 מיליון אירו; 76 מיליון אירו'),
+                                 ('€585-625 million', '585 מיליון אירו; 625 מיליון אירו'),
+                                 ('USD 1.2–1.4 billion', '1200 מיליון דולר; 1400 מיליון דולר')]:
+            available = quality.quantities(source)
+            for value in quality.quantities(expected):
+                self.assertTrue(quality.contains_quantity(value, available, exact=True))
+        self.assertEqual(quality.unsupported_quantities(
+            {'summary':'EBITDA של 72–76 מיליון אירו'}, [], filing_text='€72-76 million'), [])
+
+    def test_range_does_not_accept_wrong_unit_sign_scale_or_interior_estimate(self):
+        for output in ('76 מיליון דולר', '-76 מיליון אירו', '76 אירו', '74 מיליון אירו', '77 מיליון אירו'):
+            self.assertTrue(quality.unsupported_quantities({'summary':output}, [], filing_text='€72-76 million'))
+        for source in ('-€72-76 million', '€76-72 million', '€72-76 million USD', '-76 million EUR'):
+            self.assertTrue(quality.unsupported_quantities({'summary':'76 מיליון אירו'}, [], filing_text=source))
+        self.assertTrue(quality.contains_quantity(quality.quantities('-76 מיליון אירו')[0],
+                                                 quality.quantities('-€76 million'), exact=True))
 
     def test_base_prompt_does_not_request_arithmetic_the_gate_rejects(self):
         for forbidden in ('חשב 100 ×', 'מותר לחשב מכפלה', 'ציין איזו הגדרה חישבת',

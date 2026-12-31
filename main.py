@@ -39,7 +39,7 @@ SENDER = "maya@mailtase.co.il"
 REPORT = re.compile(r"^/(?:he/)?reports/(?:details/)?(\d+)/?$")
 DOC_HOST = "mayafiles.tase.co.il"
 MAX_BYTES = 12 * 1024 * 1024
-MAX_IXBRL_BYTES = 24 * 1024 * 1024
+MAX_IXBRL_BYTES = 40 * 1024 * 1024
 
 
 NEW_REPORTS_FROM = 1795599585  # 2026-11-25 09:39:45 UTC: user authorized new-only reset.
@@ -321,7 +321,7 @@ def download(url):
             if r.status_code != 200:
                 raise Retryable("document HTTP " + str(r.status_code))
             # Official iXBRL filings can contain megabytes of embedded images.
-            # Keep a bounded wire limit and the original parsed-document limit.
+            # Bounded wire size; iXBRL uses a text-only parser instead of a DOM.
             path = urlsplit(url).path.lower()
             is_ixbrl = path.startswith("/ixbrl/") or bool(re.search(r"/x\d+\.html?$", path))
             byte_limit = MAX_IXBRL_BYTES if is_ixbrl else MAX_BYTES
@@ -335,16 +335,17 @@ def download(url):
                 chunks.append(chunk)
             data = b"".join(chunks)
             del chunks
-            if is_ixbrl:
-                data = re.sub(rb'''(?i)\b(?:src|href)\s*=\s*(["'])data:image/[^"']*\1''', b'src=""', data)
-                if len(data) > MAX_BYTES:
-                    LOG.warning("Document size rejected file=%s stage=after_image_strip bytes=%d limit=%d",
-                                path.rsplit("/", 1)[-1], len(data), MAX_BYTES)
-                    raise DocumentTooLarge("document exceeds byte limit")
             if data.startswith(b"%PDF-"):
+                if len(data) > MAX_BYTES:
+                    raise DocumentTooLarge("document exceeds byte limit")
                 return {"inlineData": {"mimeType": "application/pdf", "data": base64.b64encode(data).decode()}}
             if urlsplit(url).path.lower().endswith(".pdf"):
                 raise Retryable("PDF URL did not return a PDF")
+            if is_ixbrl:
+                try:
+                    return extract.ixbrl_part(data)
+                except (ValueError, UnicodeError) as exc:
+                    raise Retryable(str(exc)) from None
             soup = BeautifulSoup(data, "html.parser")
             for tag in soup(["script", "style", "nav", "ix:header"]):
                 tag.decompose()
@@ -1862,6 +1863,17 @@ def early_alert(state, rid, url):
     return never
 
 
+def is_document_timeout(exc):
+    if isinstance(exc, (requests.Timeout, TimeoutError)):
+        return True
+    # Browser dependencies remain lazy, as in browser_documents().
+    try:
+        from playwright.sync_api import TimeoutError as BrowserTimeout
+    except ImportError:
+        return False
+    return isinstance(exc, BrowserTimeout)
+
+
 def process(state, model, key, documents_only=False):
     if not documents_only:
         prefilter(state)
@@ -1960,7 +1972,12 @@ def process(state, model, key, documents_only=False):
             LOG.warning("Report %s failed at %s (%s), attempt %d reason=%s", rid, stage, type(exc).__name__, attempts + 1,
                         document_failure_reason(exc) if stage == "documents" else analysis_failure_reason(exc))
             if attempts + 1 < 3 and not isinstance(exc, QualityUnresolved):
-                state.retry(rid, delay=60 if isinstance(exc, AnalysisUnresolved) else 900)
+                # A transient document timeout used to impose a 15-minute wait
+                # before even the first retry, guaranteeing a monitoring breach.
+                transient_document_timeout = stage == "documents" and is_document_timeout(exc)
+                delay = (60 * (attempts + 1) if transient_document_timeout else
+                         60 if isinstance(exc, AnalysisUnresolved) else 900)
+                state.retry(rid, delay=delay)
             else:
                 with state.db:
                     state.db.execute("UPDATE jobs SET status='unverified', attempts=attempts+1 WHERE id=?", (rid,))
