@@ -1,5 +1,7 @@
 import json
 import os
+import sys
+import types
 import unittest
 from unittest.mock import Mock, patch
 import main
@@ -27,6 +29,37 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(main.analysis_failure_reason(ValueError("secret-model-response")), "unspecified")
         self.assertEqual(main.analysis_failure_reason(KeyError("secret-key")), "response_shape")
         self.assertEqual(main.analysis_failure_reason(json.JSONDecodeError("bad", "secret", 0)), "invalid_json")
+
+    def test_document_timeout_uses_bounded_short_retries_without_replay(self):
+        browser_api = types.ModuleType('playwright.sync_api')
+        browser_api.TimeoutError = type('TimeoutError', (Exception,), {})
+        with patch.dict(sys.modules, {'playwright.sync_api': browser_api}):
+            self.assertTrue(main.is_document_timeout(browser_api.TimeoutError('private URL')))
+            self.assertFalse(main.is_document_timeout(ValueError('not a timeout')))
+        for n, error in enumerate((main.requests.ReadTimeout(), TimeoutError())):
+            rid = str(800+n)
+            self.state.db.execute("INSERT INTO jobs(id,subject,url) VALUES (?,?,?)", (rid, 'חברה-אירועים ועסקאות', 'source'))
+            self.state.db.commit()
+            with patch.object(main, 'evaluate', side_effect=error), patch.object(main.time, 'time', return_value=1000):
+                main.process(self.state, 'model', 'key')
+            self.assertEqual(self.state.db.execute('SELECT attempts,due,status FROM jobs WHERE id=?',(rid,)).fetchone(),(1,1060,'pending'))
+            with patch.object(main, 'evaluate', side_effect=error), patch.object(main.time, 'time', return_value=1060):
+                main.process(self.state, 'model', 'key')
+            self.assertEqual(self.state.db.execute('SELECT attempts,due,status FROM jobs WHERE id=?',(rid,)).fetchone(),(2,1180,'pending'))
+            with patch.object(main, 'evaluate', side_effect=error), patch.object(main.time, 'time', return_value=1180):
+                main.process(self.state, 'model', 'key')
+            self.assertEqual(self.state.db.execute('SELECT status FROM jobs WHERE id=?',(rid,)).fetchone()[0],'unverified')
+        with patch.object(main, 'evaluate') as evaluate:
+            main.process(self.state, 'model', 'key')
+            evaluate.assert_not_called()
+        self.assertEqual(self.state.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0],0)
+
+    def test_other_document_failures_keep_existing_cooldown(self):
+        self.state.db.execute("INSERT INTO jobs(id,subject,url) VALUES ('900','חברה-אירועים ועסקאות','source')")
+        self.state.db.commit()
+        with patch.object(main, 'evaluate', side_effect=main.Retryable('document HTTP 403')), patch.object(main.time, 'time', return_value=1000):
+            main.process(self.state, 'model', 'key')
+        self.assertEqual(self.state.db.execute("SELECT attempts,due FROM jobs WHERE id='900'").fetchone(),(1,1900))
 
     def test_all_companies_officer_updates(self):
         self.assertTrue(main.excluded_notice('דלתא-שינוי החזקות נושאי משרה'))
