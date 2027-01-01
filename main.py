@@ -1702,7 +1702,7 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
     event = quality.verify_event(a.pop("event", None), source_index)
     fx = cards.rates(state.db) if card else {}
     measured = cards.quantify(card, a.pop("impacts", []), filing_text, facts, fx,
-                              cards.kpis(state.db, card_issuer) if card else None)
+                              cards.kpis(state.db, card_issuer) if card else None, missing=a.get("missing", ""))
     if measured:
         a["quant"] = cards.impact_text(measured, card, fx, cards.rank(state.db, measured, card["branch"], rid))
         LOG.info("Report %s quantified pct=%.1f metrics=%s decision=%s", rid, max(i["pct"] for i in measured),
