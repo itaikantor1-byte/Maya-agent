@@ -229,6 +229,18 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn('מהחברה', feedback)
         self.assertIn('unsupported_quantity', feedback)
 
+    def test_spaced_hebrew_joiners_without_layout_remain_signed(self):
+        for source in ('כ -80 מיליון ש"ח', '-80 מיליון ש"ח', 'כ - -80 מיליון ש"ח', 'כ −80 מיליון ש"ח', 'הפסד -80 מיליון ש"ח'):
+            self.assertTrue(quality.unsupported_quantities({'summary':'80 מיליון ש"ח'}, [], filing_text=source))
+
+    def test_prefix_currency_sentence_comma_is_not_part_of_scale(self):
+        source = 'Total AUM: NIS 486.4 billion, an increase of 18.9%.'
+        self.assertEqual(quality.unsupported_quantities({'summary':'486.4 מיליארד ש"ח'}, [], filing_text=source), [])
+        for wrong in ('486.8 מיליארד ש"ח', '486.4 מיליון ש"ח', '486.4 מיליארד דולר'):
+            self.assertTrue(quality.unsupported_quantities({'summary':wrong}, [], filing_text=source))
+        for source in ('NIS 486.4 billion2', 'NIS 486.4 billion,2', 'NIS 486.4 billion.2'):
+            self.assertTrue(quality.unsupported_quantities({'summary':'486.4 מיליארד ש"ח'}, [], filing_text=source))
+
     def test_enlight_currency_prefixed_range_uses_scale_on_both_endpoints(self):
         # Exact numeric notation from 1792765, page 2; no job/model replay.
         for source, expected in [('€72-76 million', '72 מיליון אירו; 76 מיליון אירו'),
@@ -462,6 +474,30 @@ class PublicationTests(unittest.TestCase):
         with patch.object(main.subprocess,"run",side_effect=subprocess.TimeoutExpired("fixture",240)):
             with self.assertRaises(main.requests.Timeout):
                 main.bounded_analysis_post("https://openrouter.ai/api/v1/chat/completions",headers={},timeout=(10,180),json={})
+
+
+class ExplicitUnitRegressionTests(unittest.TestCase):
+    def test_perion_ordinary_share_count_is_bilingual(self):
+        source = '17,147,867 ordinary shares, representing approximately 53% of shares'
+        self.assertEqual(quality.unsupported_quantities({'summary':'17,147,867 מניות'}, [], filing_text=source), [])
+        for wrong in ('17,147,868 מניות', '17,147,867 דולר', '-17,147,867 מניות'):
+            self.assertTrue(quality.unsupported_quantities({'summary':wrong}, [], filing_text=source))
+        self.assertEqual(quality.quantities('2 million ORDINARY\nSHARES'), quality.quantities('2 מיליון מניות'))
+        for source in ('17 ordinary shareholders', '17 ordinary sharesecurities', '17 options'):
+            self.assertEqual(quality.quantities(source), [])
+
+    def test_priortech_positive_suffix_preserves_share_unit_and_sign(self):
+        self.assertEqual(quality.quantities('521+ מניות רגילות'), quality.quantities('521 מניות'))
+        for source in ('521- מניות', '-521+ מניות', '521++ מניות', '521+ דולר'):
+            self.assertFalse(quality.contains_quantity(quality.quantities('521 מניות')[0], quality.quantities(source)))
+
+    def test_explicit_maya_currency_field_does_not_cross_missing_values(self):
+        for source, expected in [('שער העסקה ב\nשקל חדש\n:\n1.14', '1.14 ש"ח'),
+                                 ('התמורה המחושבת ב שקל חדש : 798,000', '798,000 ש"ח'),
+                                 ('שקל חדש : -798,000', '-798,000 ש"ח')]:
+            self.assertEqual(quality.quantities(source), quality.quantities(expected))
+        for source in ('שקל חדש : חסר 798,000', 'שקל חדש : דולר 798,000', 'שקל חדש : 798,000.3.2'):
+            self.assertEqual(quality.quantities(source), [])
 
 
 if __name__ == "__main__":
