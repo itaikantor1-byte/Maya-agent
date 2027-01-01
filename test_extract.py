@@ -109,6 +109,60 @@ class UnitCommaTests(unittest.TestCase):
             self.assertEqual(extract.pdf_pages(fake_pdf(['test'])), [plain])
 
 
+class NumericLayoutTests(unittest.TestCase):
+    def test_spaced_approximation_requires_layout_joiner_not_negative_sign(self):
+        for plain, layout, expected in [
+            ('כ -80 מיליוני ש"ח', 'ח"ש ינוילימ 80- כ', '80 מיליון ש"ח'),
+            ('לכ -90%', '90%- כל', '90%'),
+            ('בכ -40 מיליוני ש"ח', 'ח"ש ינוילימ 40- כב', '40 מיליון ש"ח')]:
+            fixed = extract.restore_pdf_numeric_layout(plain, layout)
+            self.assertEqual(quality.unsupported_quantities({'summary':expected}, [], filing_text=fixed), [])
+        plain = 'כ -80 מיליוני ש"ח'
+        for layout in ('', 'ח"ש ינוילימ -80', '80- ב', '80- כ\n80', '80\n- כ', '80.5- כ'):
+            self.assertEqual(extract.restore_pdf_numeric_layout(plain, layout), plain)
+
+    def test_meshek_attached_joiner_keeps_positive_percentage(self):
+        plain = 'והחברהב-2.5% מהון המניות שלה'
+        fixed = extract.restore_pdf_numeric_layout(plain, 'הלש תוינמה ןוהמ 2.5% -ב הרבחהו')
+        self.assertEqual(fixed, 'והחברה ב-2.5% מהון המניות שלה')
+        self.assertEqual(quality.quantities(fixed)[0][0], 2.5)
+        for layout in ('', '-2.5% הרבחהו', '2.5% -מ הרבחהו', '2.6% -ב הרבחהו',
+                       '2.5% -ב הרבחהו\n2.5%', '2.5%\n-ב הרבחהו'):
+            self.assertEqual(extract.restore_pdf_numeric_layout(plain, layout), plain)
+
+    def test_displaced_currency_punctuation_needs_exact_layout(self):
+        cases = [
+            ('7.5 .מיליון ש"ח', '.ח"ש ןוילימ 7.5', '7.5 מיליון ש"ח'),
+            ('כ-25 .מיליוני ש״ח', '.ח״ש ינוילימ 25-כ', 'כ-25 מיליוני ש״ח'),
+            ('של100 .מיליון ש"ח', 'ח"ש ןוילימ 100 לש', 'של100 מיליון ש"ח'),
+            ('כ-440 " :מיליון ש"ח', 'ןלהל( ח"ש ןוילימ 440 -כ', 'כ-440 מיליון ש"ח'),
+            ('-7.5 .מיליון ש"ח', 'ח"ש ןוילימ -7.5', '-7.5 מיליון ש"ח')]
+        for plain, layout, expected in cases:
+            with self.subTest(plain=plain):
+                fixed = extract.restore_pdf_numeric_layout(plain, layout)
+                self.assertEqual(fixed, expected)
+                self.assertTrue(quality.quantities(fixed))
+
+    def test_amount_corroboration_rejects_wrong_value_currency_sign_and_row(self):
+        plain = '7.5 .מיליון ש"ח'
+        for layout in ('', 'ח"ש ןוילימ 7.6', 'רלוד ןוילימ 7.5', 'ח"ש ףלא 7.5',
+                       'ח"ש ןוילימ -7.5', 'ח"ש ןוילימ\n7.5', 'ח"ש ןוילימ 17.5',
+                       'ח"ש ןוילימ 7.50', 'ח"ש ןוילימ 7.5\n7.5', 'ח"ש ןוילימ 7.5.3'):
+            self.assertEqual(extract.restore_pdf_numeric_layout(plain, layout), plain)
+        for plain in ('7.5 מיליון ש"ח', '7.5.מיליון ש"ח', '7.5 מיליוני', 'הפסד-7.5%'):
+            self.assertEqual(extract.restore_pdf_numeric_layout(plain, 'ח"ש ןוילימ 7.5'), plain)
+
+    def test_pdf_pipeline_preserves_supported_amount_and_rejects_wrong_one(self):
+        plain = 'חלקה הישיר של החברה לא יעלה על 7.5 .מיליון ש"ח בשנת 2027; זהו סכום מרבי.'
+        page = Mock()
+        page.extract_text.side_effect = lambda **kw: 'ח"ש ןוילימ 7.5' if kw else plain
+        with patch('pypdf.PdfReader', return_value=Mock(pages=[page])):
+            text = extract.pdf_pages(fake_pdf(['test']))[0]
+        self.assertEqual(quality.unsupported_quantities({'summary':'7.5 מיליון ש"ח'}, [], filing_text=text), [])
+        for wrong in ('-7.5 מיליון ש"ח', '7.5 מיליון דולר', '75 מיליון ש"ח'):
+            self.assertTrue(quality.unsupported_quantities({'summary':wrong}, [], filing_text=text))
+
+
 class XbrlTests(unittest.TestCase):
     def test_key_figures_and_margins(self):
         x = extract.parse_xbrl(XBRL, SRC)
