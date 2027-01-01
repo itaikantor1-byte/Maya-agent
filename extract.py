@@ -223,6 +223,26 @@ DISPLACED_AMOUNT = re.compile(
     r"(?<![\d.,+\-])(?P<joiner>(?:ו?[בלמ]?כ|ו?[בלמ]|ו|ש)[ \t]*[-־][ \t]*)?"
     r"(?P<number>-?\d+(?:,\d{3})*(?:\.\d+)?)[ \t]+(?:[.,]|\"[ \t]*:)[ \t]*"
     r"(?P<unit>(?:אלפי|אלף|מיליוני|מיליון|מיליארד)[ \t]*(?:ש[\"״']?ח|דולרים|דולר|אירו|יורו))")
+ENCODED_MILLIONS = re.compile(r"(?<![\d.,+\-])(?P<number>-?\d+(?:,\d{3})*(?:\.\d+)?)[ \t]+\.?י[ \t]+ש[\"״']חðמיליו(?![א-ת])")
+
+
+def restore_encoded_millions(text, layout):
+    """A PDF font encodes nun as eth and plain RTL moves the unit fragments.
+
+    Repair only the observed complete ILS-million fragments, with the same
+    unique signed number adjacent to that unit in the independent layout view.
+    Never replace eth globally, infer a currency, or cross a layout line.
+    """
+    layout = layout.replace('״', '"')
+    def replace(match):
+        number = match['number']
+        token = r"(?<![\d.,+\-])" + re.escape(number) + r"(?![\d.,])"
+        if len(re.findall(token, layout)) != 1:
+            return match[0]
+        if not re.search(r"(?<![א-ת])ח[\"']ש[ \t]+יðוילימ[ \t]+" + token, layout):
+            return match[0]
+        return number + ' מיליוני ש"ח'
+    return ENCODED_MILLIONS.sub(replace, text)
 
 
 def restore_pdf_numeric_layout(text, layout):
@@ -294,9 +314,11 @@ def pdf_pages(part):
         for page in reader.pages:
             text = page.extract_text() or ""
             if (re.search(r"%[0-9]{2,}\.(?![0-9])", text) or DISPLACED_UNIT_COMMA.search(text)
-                    or ATTACHED_JOINER.search(text) or DISPLACED_AMOUNT.search(text) or SPACED_APPROX.search(text)):
+                    or ATTACHED_JOINER.search(text) or DISPLACED_AMOUNT.search(text) or SPACED_APPROX.search(text)
+                    or ENCODED_MILLIONS.search(text)):
                 try:
                     layout = page.extract_text(extraction_mode="layout") or ""
+                    text = restore_encoded_millions(text, layout)
                     text = restore_split_percentages(text, layout)
                     text = restore_displaced_unit_commas(text, layout)
                     text = restore_pdf_numeric_layout(text, layout)
