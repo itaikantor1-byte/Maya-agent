@@ -9,7 +9,7 @@ import time
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
-VERSION = "company-quality-v1.7"
+VERSION = "company-quality-v1.8"
 FACT_FIELDS = ("metric", "value", "period", "scope", "source", "page", "quote")
 EVENT_FIELDS = ("name", "stage", "previous_report", "source", "page", "quote")
 STAGES = {
@@ -70,19 +70,21 @@ SCALE = {"": Decimal(1), "אלף": Decimal(1000), "אלפי": Decimal(1000), "מ
          "מיליוני": Decimal(10**6), "מיליארד": Decimal(10**9), "thousand": Decimal(1000),
          "million": Decimal(10**6), "billion": Decimal(10**9)}
 AMOUNT = re.compile(r"(?<![\d.])(" + NUMBER + r")\s*(אלפי|אלף|מיליוני|מיליון|מיליארד|thousand|million|billion)?\s*"
-                    r"(ש[\"']?ח|₪|שקלים|דולר(?:ים)?|US\$|\$|USD|ILS|NIS|אירו|יורו|€|EUR|GBP|£|MW[h]?|GW[h]?|%|מניות|דירות)(?![A-Za-z])", re.I)
+                    r"(ש[\"']?ח|₪|שקלים|דולר(?:ים)?|US\$|\$|USD|ILS|NIS|אירו|יורו|€|EUR|GBP|£|MW[h]?|GW[h]?|%|מניות|ordinary shares|shares|דירות)(?![A-Za-z])", re.I)
 PREFIX_AMOUNT = re.compile(
     r"(?<![\w.$€£₪%-])(?P<sign>-)?(?P<unit>US\$|USD|ILS|NIS|EUR|GBP|\$|€|£|₪|%)\s*"
     r"(?P<number>" + NUMBER + r")\s*"
     r"(?P<scale>אלפי|אלף|מיליוני|מיליון|מיליארד|thousand|million|billion)?"
-    r"(?![\w,]|\.\d)", re.I)
+    r"(?!\w|[,.]\d)", re.I)
 PREFIX_RANGE = re.compile(
     r"(?<![\w.$€£₪%+\-])(?P<unit>US\$|USD|ILS|NIS|EUR|GBP|\$|€|£|₪)\s*"
     r"(?P<low>\d[\d,]*(?:\.\d+)?)[\-–](?P<high>\d[\d,]*(?:\.\d+)?)\s+"
     r"(?P<scale>אלפי|אלף|מיליוני|מיליון|מיליארד|thousand|million|billion)\b", re.I)
 ALIASES = {"שח": "ILS", 'ש"ח': "ILS", "ש'ח": "ILS", "₪": "ILS", "שקלים": "ILS", "דולר": "USD",
            "דולרים": "USD", "$": "USD", "US$": "USD", "NIS": "ILS",
-           "אירו": "EUR", "יורו": "EUR", "€": "EUR", "£": "GBP"}
+           "אירו": "EUR", "יורו": "EUR", "€": "EUR", "£": "GBP",
+           "SHARES": "מניות", "ORDINARY SHARES": "מניות", "שקל חדש": "ILS"}
+NAMED_FIELD_AMOUNT = re.compile(r"(?<!\w)(?P<unit>שקל חדש)\s*:\s*(?P<number>" + NUMBER + r")(?![\w,.])")
 
 
 def quantities(text):
@@ -93,7 +95,11 @@ def quantities(text):
     # a mathematical minus (U+2212), or a separate signed number, stays negative.
     text = re.sub(r"(?<!\w)(ו?[בלמ]?כ|ו?[בלמ]|ו|ש)[-־](?=\s*\d)", r"\1 ", text)
     text = normalized(text)
+    # Maya reports can put an explicit positive sign after a share count.
+    # Only this adjacent unit is recognized; ambiguous or negative signs stay.
+    text = re.sub(r"(?<![\w.,+\-])(\d+(?:,\d{3})*(?:\.\d+)?)\+\s+(?=מניות\b)", r"\1 ", text)
     matches = [(m.span(1), m[1], m[2], m[3], "") for m in AMOUNT.finditer(text)]
+    matches += [(m.span('number'), m['number'], None, m['unit'], '') for m in NAMED_FIELD_AMOUNT.finditer(text)]
     matches += [(m.span("number"), m["number"], m["scale"], m["unit"], m["sign"] or "")
                 for m in PREFIX_AMOUNT.finditer(text)
                 if not (m["unit"] == "%" and re.search(r"\d\s*$", text[:m.start()]))]
