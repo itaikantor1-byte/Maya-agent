@@ -78,6 +78,20 @@ class DownloadTests(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 self.download(doc.encode())
 
+    def test_mixed_tagged_financial_pages_keep_order_and_footnotes(self):
+        doc = ('<div class="stl_view">' + 'Introduction '*20 + '</div>'
+               '<div class="q_stl_ q_stl_02"><div class="q_stl_view">'
+               '<p>Assets 12,640,955 thousand ILS; comparison 10,956,300.</p>'
+               '<p>Footnote: comparison reclassified.</p></div></div>'
+               '<div class="stl_view">Last page</div>')
+        pages = self.download(doc.encode())['_text_pages']
+        self.assertEqual(len(pages), 3)
+        self.assertIn('Assets 12,640,955', pages[1])
+        self.assertIn('comparison reclassified', pages[1])
+        self.assertEqual(pages[2], 'Last page')
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            self.download(doc.replace('class="q_stl_view"', 'class="unknown_view"').encode())
+
     def test_paginated_ixbrl_ranking_and_coverage_are_explicit(self):
         import quality
         source = 'https://mayafiles.tase.co.il/ixbrl/X1.htm'
