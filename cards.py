@@ -15,7 +15,7 @@ import requests
 import quality
 
 LOG = logging.getLogger("maya")
-VERSION = "company-cards-v4"
+VERSION = "company-cards-v5"
 FORMAT = 2  # saved with each card; older cards are rebuilt on the next refresh
 API = "https://maya.tase.co.il/api/v1/companies/"
 FX_URL = "https://www.boi.org.il/PublicApi/GetExchangeRates"
@@ -49,10 +49,11 @@ deal_value הוא התמורה בעסקה, debt הוא גיוס חוב חדש. �
 בדוח תקופתי, רבעוני או חצי שנתי כלול ב-facts, אם פורסמו ברמת הקבוצה, את הנתונים הבאים בשמות מדויקים אלה: "צבר הזמנות" (בכסף), "צבר בשל" (ב-MW או בכסף; כל הפרויקטים הבשלים, כולל פעילים ובהקמה, לפי הגדרת החברה), "הספק מחובר" (ב-MW) ו-"EBITDA" (רק לשנה מלאה). רשום scope "מאוחד", ב-period את התאריך או התקופה כפי שפורסמו, וב-value את המספר בדיוק כפי שנכתב עם היחידה. הם נשמרים בכרטיס החברה כבסיס לאחוזים בדיווחים הבאים.
 '''
 IMPACT_POLICY += '''
+ייחוס סכומים: הוסף לכל impact את scope (company לסכום שכבר מיוחס למדווחת, project לסכום הפרויקט כולו, unknown כשלא ברור) ואת scope_quote (ציטוט רציף ומדויק עד 600 תווים מהמקור שמוכיח את ייחוס הסכום). כשיש שותף או בעלות חלקית, אסור להניח שחלק ריק הוא 100%. ב-project ציין share רק כששיעור הבעלות והקשר לסכום מוכחים באותו ציטוט; ב-company אל תכפיל שוב בחלק הבעלות. אם לא ברור למי התזרים שייך, סמן unknown והשאר את הסכום המדווח בתקציר עם ההסתייגות, ללא יחס לחברה. שיעור מניות שנמכרות אינו שיעור להחלה על תמורה שכבר משולמת למוכרת.
 לכרטיס החברה: ב-facts שמור מתוך המקור שנקרא גם הכנסות, עלות מכר והוצאות, רווחיות ותזרים, חוב ומזומן, צבר ומועדי מימוש, תחזיות הנהלה ו-3–5 מדדים ענפיים מרכזיים כשדווחו. לכל נתון ציין metric, value עם יחידה ומטבע, period, scope, source ו-page. תחזית תסומן במילה "תחזית" בשם המדד ותציין תקופת יעד; אין ליצור תחזית משלך. הפרד מאוחד/סולו/מגזר/פרויקט וחלק חברה. שמור גם נתון אפס או הפסד אם דווח; נתון חסר אינו אפס. אל תמלא נתון ממקור שלא נקרא. הנתונים נשמרים כהיסטוריה מצוטטת ולא כהוכחה לתוקף תחזית נוכחי.
 '''
 IMPACT_FIELDS = ("what", "metric", "amount", "amount_high", "scale", "currency", "direction", "timing", "years",
-                 "share", "status")
+                 "share", "status", "scope", "scope_quote")
 SCALE = {"one": 1, "thousand": 1e3, "million": 1e6, "billion": 1e9}
 # metric -> primary comparison bases, then fallbacks when the primary basis is absent.
 COMPARE = {
@@ -357,7 +358,8 @@ def clean(items):
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, dict):
             continue
-        row = {k: str(item.get(k) if item.get(k) is not None else "").strip()[:80] for k in IMPACT_FIELDS}
+        row = {k: str(item.get(k) if item.get(k) is not None else "").strip()[:600 if k == "scope_quote" else 80]
+               for k in IMPACT_FIELDS}
         if row["metric"] in COMPARE and row["what"] and _num(row["amount"]):
             result.append(row)
     return result[:3]
@@ -533,7 +535,45 @@ def verified_years(years, text):
         years == 2 and bool(re.search(r"(?<!\w)שנתיים(?!\w)", text)))
 
 
-def quantify(card, impacts, text, facts, fx, saved=None):
+OWNERSHIP = re.compile(r"מוחזק|מחזיק|החזק|אחזק|בעלות|חלק החברה|חלקה של החברה|שותפ|שותף|ownership|stake|holds?|interest", re.I)
+COMPANY_AMOUNT = re.compile(r"חלק(?:ה של)? החברה|(?:תמורה|תזרים|רווח)(?: הצפוי[ה]?)? לחברה|החברה (?:תקבל|תשלם)|(?:תשולם|ישולם|שיוותר|שייוותר).{0,20}לחברה|the company's share|attributable to the company", re.I)
+SCOPE_UNCERTAINTY = re.compile(r"חלוקת.{0,45}(?:תזרים|תמורה)|(?:חלק החברה|ייחוס|מיוחס).{0,45}(?:חסר|לא ברור|אינו ברור)|האם.{0,45}(?:מיוחס|מלוא|חלק)")
+
+
+def scope_verified(row, text, missing=""):
+    """Do not silently assign a partially owned project's full amount to its parent.
+
+    Missing scope on older simple filings stays compatible. Shared ownership,
+    an explicit share, or uncertainty requires a literal, amount-bearing quote.
+    This is a conservative comparison gate, not a materiality decision.
+    """
+    scope, share = row["scope"], _num(row["share"])
+    if scope == "unknown" or SCOPE_UNCERTAINTY.search(quality.normalized(missing)):
+        return False
+    ownership = OWNERSHIP.search(text)
+    partial = bool(ownership and any(0 < float(m[1]) < 100 for m in re.finditer(r"(\d+(?:\.\d+)?)\s*%", text)))
+    if not partial and share is None:
+        return scope in ("", "company")
+    quote = quality.normalized(re.sub(r"(?<=\d),(?=\d{3})", "", row["scope_quote"]))
+    if len(quote) < 12 or quote not in quality.normalized(text):
+        return False
+    amount = abs(_num(row["amount"])) * SCALE.get(row["scale"], 1)
+    if row["metric"] == "capacity_mw":
+        if not any(re.search(r"MW|מגה", quote[max(0,s-15):e+15]) for s,e in _spots(amount, quote)):
+            return False
+    elif not verified(amount, row["currency"], quote):
+        return False
+    if scope == "company":
+        # Already attributable proceeds must never be multiplied a second time.
+        return share is None and bool(COMPANY_AMOUNT.search(quote))
+    if scope != "project" or share is None or not 0 < share < 100:
+        return False
+    ownership_before = r"(?:מוחזק(?:ת|ים|ות)?|מחזיק(?:ה|ים|ות)?|בבעלות|חלק(?:ה של)? החברה|ownership|stake|holds?).{0,25}$"
+    return any(re.search(ownership_before, quote[max(0,s-65):s], re.I) and re.match(r"\s*%", quote[e:])
+               for s,e in _spots(share, quote))
+
+
+def quantify(card, impacts, text, facts, fx, saved=None, missing=""):
     """Turn the model's pointers into verified percentages. Returns [] when nothing could be verified."""
     if not card or not impacts:
         return []
@@ -553,6 +593,8 @@ def quantify(card, impacts, text, facts, fx, saved=None):
             reason = "amount"
         if share is not None and (not 0 < share < 100 or not _spots(share, text)):
             reason = reason or "share"
+        if not scope_verified(row, text, missing):
+            reason = reason or "unverified_company_scope"
         if reason:
             LOG.info("Impact rejected metric=%s reason=%s", row["metric"], reason)
             continue

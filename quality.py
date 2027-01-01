@@ -9,7 +9,7 @@ import time
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
-VERSION = "company-quality-v1.8"
+VERSION = "company-quality-v1.9"
 FACT_FIELDS = ("metric", "value", "period", "scope", "source", "page", "quote")
 EVENT_FIELDS = ("name", "stage", "previous_report", "source", "page", "quote")
 STAGES = {
@@ -399,11 +399,38 @@ def review_feedback(codes, unmatched=()):
     # Generated numeric/unit pairs only. Never insert arbitrary output or source
     # prose as review instructions, and keep the existing one-review budget.
     details = [{"value": format(v, "f"), "unit": u} for v, u, _ in unmatched[:8]]
-    return ",".join(codes) + ("; מספרים ללא התאמה במקור/בסיס שסופק: " +
+    bound_hint = ("; סכום המתואר כמעל או לפחות הוא גבול תחתון, לא תקרה ולא חשיפה מרבית. "
+                  "אין להסיק ממנו שהחשיפה זניחה; בדוק את אי הוודאות והסעדים בלי לקבוע מהותיות אוטומטית."
+                  if "lower_bound_as_exposure_cap" in codes else "")
+    return ",".join(codes) + bound_hint + ("; מספרים ללא התאמה במקור/בסיס שסופק: " +
         json.dumps(details, ensure_ascii=False) +
         "; גם מספר שחושב נכון, כגון חלוקת הכנסות כוללות במספר שנים, אינו נתון מדווח. "
-        "השמט אותו מהתקציר והנימוק; כלול ב-impacts את הסכום הכולל ומשך ההסכם בלבד, והקוד יחשב בנפרד."
+        "השמט אותו מהתקציר והנימוק; אל תחליפו בחישוב, בהמרת מטבע או באחוז חדש. "
+        "בעלות מלאה תתואר במילים כאשר 100% אינו כתוב. כלול ב-impacts רק סכומים מדווחים, והקוד יחשב בנפרד."
         if details else "")
+
+
+def lower_bound_minimized(result, filing_text):
+    """Catch the observed legal-exposure floor being presented as a small cap."""
+    source = normalized(filing_text)
+    if not re.search(r"תובענ|תביע|נזק|חשיפה|סעדים|claim|damages", source, re.I):
+        return False
+    bounds = []
+    for match in re.finditer(r"(?:למעלה\s+מ|יותר\s+מ|מעל|לפחות|more than|at least)\s*[-:]?\s*", source, re.I):
+        following = source[match.end():match.end()+90]
+        amount = AMOUNT.match(following)
+        if amount:
+            bounds.extend(q for q in quantities(amount[0]) if q[1] in ("ILS", "USD", "EUR", "GBP"))
+    body = normalized(result.get("summary", "") + "\n" + result.get("importance", ""))
+    for clause in re.split(r"[;\n]|(?<!\d)\.(?!\d)", body):
+        if not any(contains_quantity(q, bounds, exact=True) for q in quantities(clause)):
+            continue
+        for m in re.finditer(r"בלבד|זניח|מוגבל[ת]?\s+ל|תקרת|חשיפה (?:ה)?מרבית", clause):
+            before = clause[max(0,m.start()-55):m.start()]
+            if re.search(r"לא|אין|אינו|אינה|בלתי|בלי|ללא", before):
+                continue
+            return True
+    return False
 
 
 def issues(result, verified, historical=(), card=None, partial=False, filing_text=""):
@@ -412,6 +439,8 @@ def issues(result, verified, historical=(), card=None, partial=False, filing_tex
     body = result.get("summary", "") + "\n" + result.get("importance", "")
     if unsupported_quantities(result, verified, historical, card, filing_text):
         codes.append("unsupported_quantity")
+    if lower_bound_minimized(result, filing_text):
+        codes.append("lower_bound_as_exposure_cap")
     if result.get("decision") == "material":
         if not all(re.search(label + r"\s*[^;\n]{5,}", result.get("importance", ""))
                    for label in ("חדש:", "ביחס לחברה:", "השפעה:", "תנאים:")):

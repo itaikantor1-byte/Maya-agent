@@ -122,7 +122,8 @@ class CardTests(unittest.TestCase):
 
     def test_long_contract_is_spread_and_share_applied(self):
         text = 'הסכם בהיקף של 1,000 מיליון ש"ח לתקופה של 10 שנים; חלק החברה 50%'
-        item = self.one(text, metric="revenue", amount="1000", amount_high="", timing="total", years="10", share="50")
+        item = self.one(text, metric="revenue", amount="1000", amount_high="", timing="total", years="10", share="50",
+                        scope="project", scope_quote=text)
         self.assertAlmostEqual(item["pct"], 50 / 7729 * 100, places=1)
         self.assertIsNone(self.one(text, metric="revenue", amount="1000", amount_high="", share="40"))
 
