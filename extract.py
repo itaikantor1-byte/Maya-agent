@@ -31,7 +31,9 @@ class IxbrlText(HTMLParser):
         if self.hidden:
             return
         attrs = dict(attrs)
-        if tag == "div" and "stl_view" in (attrs.get("class") or "").split():
+        # The official Israel Canada annual package also uses q_stl_view for
+        # its tagged financial-statement pages. Keep both in document order.
+        if tag == "div" and {"stl_view", "q_stl_view"}.intersection((attrs.get("class") or "").split()):
             if self.page_depth is not None or len(self.pages) >= 600:
                 raise ValueError("iXBRL page boundaries invalid")
             self.page_depth = self.depth
@@ -215,6 +217,51 @@ def restore_split_percentages(text, layout):
 
 
 DISPLACED_UNIT_COMMA = re.compile(r"(?<![\w.,+\-])(-?\d+(?:,\d{3})*)\s+,(מניות|דירות)\b")
+ATTACHED_JOINER = re.compile(r"(?P<word>[א-ת]{2,})(?P<joiner>[בלמכוש])[-־](?P<number>\d+(?:\.\d+)?)\s*%")
+SPACED_APPROX = re.compile(r"(?<!\w)(?P<joiner>ו?[בלמ]?כ)[ \t]+[-־][ \t]*(?P<number>\d+(?:,\d{3})*(?:\.\d+)?)(?P<pct>[ \t]*%)?")
+DISPLACED_AMOUNT = re.compile(
+    r"(?<![\d.,+\-])(?P<joiner>(?:ו?[בלמ]?כ|ו?[בלמ]|ו|ש)[ \t]*[-־][ \t]*)?"
+    r"(?P<number>-?\d+(?:,\d{3})*(?:\.\d+)?)[ \t]+(?:[.,]|\"[ \t]*:)[ \t]*"
+    r"(?P<unit>(?:אלפי|אלף|מיליוני|מיליון|מיליארד)[ \t]*(?:ש[\"״']?ח|דולרים|דולר|אירו|יורו))")
+
+
+def restore_pdf_numeric_layout(text, layout):
+    """Repair only numeric punctuation/joiners corroborated on the same PDF page.
+
+    A unique, exactly matching layout token is required. Different values, units,
+    signs, row-separated labels or ambiguous repeated numbers stay untouched.
+    """
+    clean = lambda s: re.sub(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", s).replace('״', '"')
+    layout = clean(layout)
+    def unique_number(number):
+        token = r"(?<![\d.,+\-])" + re.escape(number) + r"(?![\d.,])"
+        return token if len(re.findall(token, layout)) == 1 else None
+    def joiner(match):
+        token = unique_number(match['number'])
+        if token and re.search(token + r"[ \t]*%[ \t]*[-־][ \t]*" + match['joiner'] + r"(?![א-ת])", layout):
+            return match['word'] + ' ' + match['joiner'] + '-' + match['number'] + '%'
+        return match[0]
+    text = ATTACHED_JOINER.sub(joiner, text)
+    def approximation(match):
+        token = unique_number(match['number'])
+        suffix = r"[ \t]*%" if match['pct'] else ""
+        if token and re.search(token + suffix + r"[ \t]*[-־][ \t]*" + re.escape(match['joiner'][::-1]) + r"(?![א-ת])", layout):
+            return match['joiner'] + '-' + match['number'] + (match['pct'] or '')
+        return match[0]
+    text = SPACED_APPROX.sub(approximation, text)
+    def amount(match):
+        token = unique_number(match['number'])
+        if not token:
+            return match[0]
+        unit = clean(match['unit'])
+        forward = r"[ \t]*".join(map(re.escape, unit.split()))
+        backward = r"[ \t]*".join(map(re.escape, unit[::-1].split()))
+        adjacent = (r"(?<![א-ת])" + backward + r"[ \t]+" + token +
+                    "|" + token + r"[ \t]+" + forward + r"(?![א-ת])")
+        if re.search(adjacent, layout):
+            return (match['joiner'] or '') + match['number'] + ' ' + match['unit']
+        return match[0]
+    return DISPLACED_AMOUNT.sub(amount, text)
 
 
 def restore_displaced_unit_commas(text, layout):
@@ -246,11 +293,13 @@ def pdf_pages(part):
         pages = []
         for page in reader.pages:
             text = page.extract_text() or ""
-            if re.search(r"%[0-9]{2,}\.(?![0-9])", text) or DISPLACED_UNIT_COMMA.search(text):
+            if (re.search(r"%[0-9]{2,}\.(?![0-9])", text) or DISPLACED_UNIT_COMMA.search(text)
+                    or ATTACHED_JOINER.search(text) or DISPLACED_AMOUNT.search(text) or SPACED_APPROX.search(text)):
                 try:
                     layout = page.extract_text(extraction_mode="layout") or ""
                     text = restore_split_percentages(text, layout)
                     text = restore_displaced_unit_commas(text, layout)
+                    text = restore_pdf_numeric_layout(text, layout)
                 except Exception:
                     # Preserve original evidence if the corroborating view fails.
                     pass
