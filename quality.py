@@ -392,7 +392,66 @@ def unsupported_quantities(result, verified, historical=(), card=None, filing_te
     # directly to the current filing instead of blocking it or storing invented
     # period/scope metadata. This is numeric traceability, not semantic proof.
     allowed += quantities(filing_text)
-    return list(dict.fromkeys(q for q in quantities(body) if not contains_quantity(q, allowed)))
+    derived = derived_quantities(allowed, filing_text)
+    return list(dict.fromkeys(q for q in quantities(body)
+                              if not contains_quantity(q, allowed) and not near_derived(q, derived)))
+
+
+# Latest Bank of Israel rates to the shekel ({'USD': 3.6, 'EUR': 3.9, ...});
+# main sets this before checking. Empty means no currency conversion is accepted.
+FX = {}
+MONEY = ("ILS", "USD", "EUR", "GBP")
+FULL_OWNERSHIP = re.compile(r"בבעלות(?:ה|ו|ם|ן)?\s+(?:ה)?מלאה|בבעלות\s+מלאה|wholly[\s-]owned", re.I)
+
+
+def derived_quantities(source, filing_text=""):
+    """Simple arithmetic on source numbers, with a relative tolerance.
+
+    Sums and differences of two amounts in the same currency (660 - 100 = 560),
+    percentage-point gaps between two source percentages (6.5% - 3.5% = 3 points),
+    shekel conversions of a foreign-currency source amount at the current
+    representative rate (3% tolerance for rate moves), and 100% for a stated
+    full ownership. Never derives from numbers absent from the source.
+    """
+    by_unit = {}
+    for value, unit, _ in source:
+        bucket = by_unit.setdefault(unit, [])
+        if value not in bucket and len(bucket) < 40:
+            bucket.append(value)
+    derived = []
+    for unit, values in by_unit.items():
+        if unit not in MONEY and unit != "%":
+            continue
+        for i, a in enumerate(values):
+            for b in values[i + 1:]:
+                derived.append((abs(a - b), unit, Decimal("0.01")))
+                if unit in MONEY:
+                    derived.append((a + b, unit, Decimal("0.01")))
+    for unit in ("USD", "EUR", "GBP"):
+        rate = FX.get(unit)
+        if rate:
+            for value in by_unit.get(unit, []):
+                derived.append((value * Decimal(str(rate)), "ILS", Decimal("0.03")))
+    if FULL_OWNERSHIP.search(normalized(filing_text)):
+        derived.append((Decimal(100), "%", Decimal(0)))
+    return [d for d in derived if d[0] != 0]
+
+
+def display_quantity(q):
+    value, unit, _ = q
+    symbol = {"ILS": "₪", "USD": "$", "EUR": "€", "GBP": "£"}.get(unit)
+    if symbol and abs(value) >= 10**9:
+        return f"{format((value / 10**9).normalize(), 'f')} מיליארד {symbol}"
+    if symbol and abs(value) >= 10**6:
+        amount = (value / 10**6).normalize()
+        return f"{format(amount, 'f')} מיליון {symbol}"
+    number = format(value.normalize(), "f")
+    return number + unit if unit == "%" else f"{number} {symbol or unit}"
+
+
+def near_derived(wanted, derived):
+    value, unit, rounding = wanted
+    return any(unit == u and abs(value - v) <= max(rounding, abs(v) * tol) for v, u, tol in derived)
 
 
 def review_feedback(codes, unmatched=()):

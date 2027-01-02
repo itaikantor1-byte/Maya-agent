@@ -420,7 +420,7 @@ class PublicationTests(unittest.TestCase):
         saved = self.state.db.execute("SELECT analysis FROM jobs WHERE id='50'").fetchone()[0]
         self.assertNotIn('_fact_diagnostics', saved)
 
-    def test_failed_check_gets_one_review_then_unverified_without_outbox(self):
+    def test_failed_check_gets_one_review_then_material_alert_with_warning(self):
         bad=dict(ANSWER,summary="הזמנה של 700 מיליון דולר")
         with patch.object(main,"analyze_with_backup",side_effect=lambda *a:dict(bad)) as model:
             main.process(self.state,"fixture","fixture")
@@ -429,8 +429,9 @@ class PublicationTests(unittest.TestCase):
             main.process(self.state,"fixture","fixture")
             main.process(self.state,"fixture","fixture")
         self.assertEqual(model.call_count,2)
-        self.assertEqual(self.state.db.execute("SELECT status FROM jobs").fetchone()[0],"unverified")
-        self.assertEqual(self.state.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0],0)
+        self.assertEqual(self.state.db.execute("SELECT status FROM jobs").fetchone()[0],"done")
+        text=self.state.db.execute("SELECT text FROM outbox").fetchone()[0]
+        self.assertIn("⚠️ מספרים שלא נמצאו במסמך ויש לבדוק ידנית: 700 מיליון $",text)
 
     def test_corrected_response_passes_after_one_review(self):
         corrected = dict(ANSWER, summary=QUOTE, facts=[FACT], economic_assessment=
