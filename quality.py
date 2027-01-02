@@ -9,7 +9,7 @@ import time
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
-VERSION = "company-quality-v1.9"
+VERSION = "company-quality-v1.10"
 FACT_FIELDS = ("metric", "value", "period", "scope", "source", "page", "quote")
 EVENT_FIELDS = ("name", "stage", "previous_report", "source", "page", "quote")
 STAGES = {

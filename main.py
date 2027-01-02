@@ -29,6 +29,7 @@ import extract
 import rules
 import economics
 import quality
+import numeric_review
 import subscribers
 
 LOG = logging.getLogger("maya")
@@ -709,7 +710,7 @@ SECTOR_PLAYBOOK = '''
 - אשראי חוץ-בנקאי: היקף תיק האשראי, מרווח, הפרשות וחובות בעייתיים, מינוף ומקורות מימון.
 - תיירות ומלונאות: תפוסה, מחיר ממוצע לחדר (ADR), RevPAR.
 לכל סקטור אחר בחר את 4–6 המדדים המקובלים בו. בשדה importance הצג את מדדי הסקטור המרכזיים ואת השינוי בהם, ובשדה missing ציין אילו מדדי מפתח של הסקטור לא נמצאו במסמכים. אל תמציא מדד שאינו מופיע במקור.'''
-SYSTEM = SYSTEM.replace("סכום שדות הטקסט עד 2700 תווים", "סכום שדות הטקסט עד 3300 תווים") + SECTOR_PLAYBOOK + economics.POLICY + cards.IMPACT_POLICY + quality.POLICY
+SYSTEM = SYSTEM.replace("סכום שדות הטקסט עד 2700 תווים", "סכום שדות הטקסט עד 3300 תווים") + SECTOR_PLAYBOOK + economics.POLICY + cards.IMPACT_POLICY + quality.POLICY + numeric_review.POLICY
 FIELDS = ["decision", "duplicate_of", "company", "title", "reported_at", "summary", "importance", "impact", "confidence", "missing", "sector"]
 
 
@@ -1644,6 +1645,8 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
     if event_history:
         parts.append({"text": event_history})
     quality_review = state.get("quality_review:" + rid)
+    numeric_draft = state.get("numeric_review:" + rid)
+    numeric_draft = json.loads(numeric_draft) if numeric_draft else None
     if quality_review:
         parts.append({"text": "בקרת פרסום נוספת: נמצאו בעיות ראיה/נימוק בפלט הקודם: " + quality_review +
             ". בדוק מול המקור המצוטט. השמט קביעה מספרית שאינה נתמכת; אל תמציא ציטוט. "
@@ -1687,18 +1690,36 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
         parts.insert(0, {"text": "מיפוי עמודות מאומת חשבונית מטבלת התאמת ההחזקות:\n" + labelled +
             "\nאין להחליף יתרת פתיחה בתנועת התאמה. התאמה אינה מוכיחה רכישה במועד הפרסום; קרא גם הערות שוליים."})
     quality_started = time.monotonic()
+    numeric_table = numeric_review.table_part(source_index)
+    if numeric_table:
+        parts.append(numeric_table)
+    analysis_parts, analysis_previous = parts, previous
+    if numeric_draft:
+        analysis_parts = numeric_review.repair_parts(numeric_draft, source_index, parts, FIELDS)
+        analysis_previous = {i: value for i, value in previous.items() if i == numeric_draft.get("duplicate_of")}
+        LOG.info("Report %s numeric_repair requested fields=%s context_chars=%d original_chars=%d", rid,
+                 ",".join(numeric_draft.get("_numeric_targets", [])),
+                 len(json.dumps(analysis_parts)), len(json.dumps(parts)))
     try:
-        a = analyze_with_backup(state, parts, previous, model, key, priority)
+        a = analyze_with_backup(state, analysis_parts, analysis_previous, model, key, priority)
     except (AnalysisRateLimit, WorkDeferred):
         raise
     except Exception as exc:
         raise AnalysisFailure("analysis request failed") from exc
+    if numeric_draft:
+        a, numeric_outcome = numeric_review.merge_repair(numeric_draft, a, source_index,
+            numeric_draft.get("facts", []), facts, card, filing_text)
+        LOG.info("Report %s numeric_repair result=%s", rid, numeric_outcome)
     fact_input = a.pop("_fact_diagnostics", {})
     supplied_fact_count = fact_input.get("raw", len(a.get("facts", [])))
     fact_rejections = {}
     a["facts"] = quality.verify_facts(a.get("facts", []), source_index, fact_rejections)
     LOG.info("Report %s fact_diagnostics input=%s verification=%s", rid,
              json.dumps(fact_input, sort_keys=True), json.dumps(fact_rejections, sort_keys=True))
+    a, omitted_numeric = numeric_review.strip_optional(a, a["facts"], facts, card, filing_text)
+    if omitted_numeric:
+        LOG.info("Report %s numeric_optional_omitted count=%d fields=%s reason=unverified_currency_equivalent", rid,
+                 len(omitted_numeric), ",".join(sorted(set(omitted_numeric))))
     event = quality.verify_event(a.pop("event", None), source_index)
     fx = cards.rates(state.db) if card else {}
     measured = cards.quantify(card, a.pop("impacts", []), filing_text, facts, fx,
@@ -1751,12 +1772,23 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
     if problems and a["decision"] != "unknown":
         if not quality_review:
             state.set("quality_review:" + rid, feedback)
+            if problems == ["unsupported_quantity"]:
+                draft = dict(a, _numeric_feedback=feedback, _numeric_targets=numeric_review.affected_fields(
+                    a, a.get("facts", []), facts, card, filing_text))
+                if event:
+                    draft["event"] = event
+                state.set("numeric_review:" + rid, json.dumps(draft, ensure_ascii=False))
             raise WorkDeferred(2)
         a["decision"] = "unknown"
         a["quality_unresolved"] = True
         a["missing"] = "לא הושלמה בקרת ראיות וקשר לחברה לאחר בדיקה נוספת."
     if a["decision"] == "unknown" and quality_review:
         a["quality_unresolved"] = True
+    # The current report has consumed its one publication review. Retain no
+    # extra draft after completion, and never queue a historical report here.
+    if numeric_draft:
+        with state.db:
+            state.db.execute("DELETE FROM meta WHERE k=?", ("numeric_review:" + rid,))
     if issuer and a["decision"] in ("material", "not_material", "duplicate") and not historical:
         # XBRL facts are computed separately; only quote-backed facts belong in
         # this source memory. Neither this operation nor the idle loop queues alerts.
@@ -2424,6 +2456,7 @@ def main():
     LOG.info("Economic context %s active", economics.VERSION)
     LOG.info("Company cards %s active", cards.VERSION)
     LOG.info("Company quality %s active; source memory only, historical replay off", quality.VERSION)
+    LOG.info("Numeric publication %s active; one bounded review, no historical replay", numeric_review.VERSION)
     LOG.info("Maya monitor started with independent mail, analysis and delivery loops")
     for worker in workers:
         worker.join()
