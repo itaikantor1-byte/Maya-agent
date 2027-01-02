@@ -16,8 +16,8 @@ import sqlite3
 import threading
 import time
 from email import policy
-from email.utils import parseaddr, parsedate_to_datetime
-from datetime import datetime
+from email.utils import format_datetime, parseaddr, parsedate_to_datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -172,6 +172,7 @@ class State:
           analysis TEXT, notice INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS mail(id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS job_mail(job TEXT, mid TEXT, PRIMARY KEY(job, mid));
+        CREATE TABLE IF NOT EXISTS maya_seen(id TEXT PRIMARY KEY, seen REAL);
         CREATE TABLE IF NOT EXISTS trash(mid TEXT PRIMARY KEY, status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS sent(id TEXT PRIMARY KEY, analysis TEXT);
         CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, text TEXT, status TEXT DEFAULT 'pending');
@@ -501,6 +502,109 @@ def maya_list_probe():
                           newest_published=newest.get("publishDate"))
     LOG.info("Maya list probe %s", json.dumps(result, ensure_ascii=False))
     return result
+
+
+MAYA_DETAIL = "https://maya.tase.co.il/api/v1/reports/"
+MAYA_HEADERS = {"Accept": "application/json", "Content-Type": "application/json"}
+
+
+class MayaListBlocked(Retryable):
+    pass
+
+
+def maya_list_rows():
+    r = requests.post(MAYA_LIST, timeout=(10, 20), allow_redirects=False, json={"pageNumber": 1}, headers=MAYA_HEADERS)
+    if r.status_code in (403, 429):
+        raise MayaListBlocked("Maya list HTTP " + str(r.status_code))
+    if r.status_code != 200 or "json" not in r.headers.get("Content-Type", ""):
+        raise Retryable("Maya list HTTP " + str(r.status_code))
+    rows = r.json()
+    if not isinstance(rows, list):
+        raise Retryable("Maya list not a list")
+    return rows
+
+
+def maya_publish_epoch(value):
+    """Maya publishDate is Israel local time without a zone: '2027-01-01T16:07:06.98'."""
+    try:
+        stamp = datetime.fromisoformat(str(value)[:19])
+    except (TypeError, ValueError):
+        return None
+    if stamp.tzinfo is None:
+        # Israel is UTC+2 in winter and UTC+3 in summer (late March to late October).
+        summer = 4 <= stamp.month <= 9 or (stamp.month == 3 and stamp.day >= 27) or (stamp.month == 10 and stamp.day < 25)
+        stamp = stamp.replace(tzinfo=timezone(timedelta(hours=3 if summer else 2)))
+    return stamp.timestamp()
+
+
+def maya_noise(row):
+    """Mutual-fund notices and the exchange's own circulars are not company reports."""
+    companies = row.get("companies") or []
+    if not companies:
+        return True
+    if str(row.get("formId") or "").startswith("ק"):
+        return True
+    return all(c.get("companyType") == 2 or str(c.get("name", "")).strip() == "הודעות בורסה" for c in companies)
+
+
+def maya_full_title(rid, fallback):
+    try:
+        r = requests.get(MAYA_DETAIL + rid, timeout=(10, 20), allow_redirects=False, headers={"Accept": "application/json"})
+        if r.status_code == 200 and "json" in r.headers.get("Content-Type", ""):
+            title = str(r.json().get("title") or "").strip()
+            if title:
+                return title
+    except (requests.RequestException, ValueError):
+        pass
+    return fallback
+
+
+def maya_poll(state):
+    """Queue reports published on Maya that did not arrive by email.
+
+    Email stays the main source. Reports already queued from email are skipped,
+    so each report is analysed once. The first run only records the current list,
+    so a restart never floods Telegram with earlier reports.
+    """
+    if os.getenv("MAYA_LIST_INTAKE", "1") == "0":
+        return
+    rows = maya_list_rows()
+    ids = [str(row.get("id")) for row in rows if str(row.get("id") or "").isdigit()]
+    if not state.get("maya_list_seeded"):
+        with state.db:
+            state.db.executemany("INSERT OR IGNORE INTO maya_seen VALUES (?,?)", [(i, time.time()) for i in ids])
+            state.db.execute("INSERT OR REPLACE INTO meta VALUES ('maya_list_seeded','1')")
+        LOG.info("Maya list intake started; %d current reports recorded without analysis", len(ids))
+        return
+    queued = 0
+    for row in rows:
+        rid = str(row.get("id") or "")
+        if not rid.isdigit() or state.db.execute("SELECT 1 FROM maya_seen WHERE id=?", (rid,)).fetchone():
+            continue
+        published = maya_publish_epoch(row.get("publishDate"))
+        known = state.db.execute("SELECT 1 FROM jobs WHERE id=?", (rid,)).fetchone()
+        reason = ("already_queued" if known else "noise" if maya_noise(row)
+                  else "old" if published is None or published < max(NEW_REPORTS_FROM, time.time() - MAX_ALERT_AGE) else "")
+        if not reason:
+            company = ", ".join(str(c.get("name", "")).strip() for c in row.get("companies") or [] if c.get("name"))
+            title = maya_full_title(rid, str(row.get("title") or "").strip())
+            subject = (company + " - " + title) if company else title
+            date = format_datetime(datetime.fromtimestamp(published, timezone.utc))
+            url = "https://maya.tase.co.il/reports/details/" + rid
+            with state.db:
+                state.db.execute("INSERT OR IGNORE INTO jobs(id,subject,date,url) VALUES (?,?,?,?)", (rid, subject, date, url))
+                state.db.execute("INSERT OR IGNORE INTO timing(id,received) VALUES (?,?)", (rid, time.time()))
+            queued += 1
+            LOG.info("Report %s ingested source=maya_list published_epoch=%.0f lag_seconds=%.0f",
+                     rid, published, time.time() - published)
+        with state.db:
+            state.db.execute("INSERT OR IGNORE INTO maya_seen VALUES (?,?)", (rid, time.time()))
+        if reason and reason != "already_queued":
+            LOG.info("Report %s maya_list_skipped reason=%s", rid, reason)
+    with state.db:
+        state.db.execute("DELETE FROM maya_seen WHERE rowid NOT IN (SELECT rowid FROM maya_seen ORDER BY rowid DESC LIMIT 3000)")
+    if queued:
+        LOG.info("Maya list intake queued %d reports missing from email", queued)
 
 
 HEAVY_RESOURCES = {"image", "font", "media"}
@@ -2301,7 +2405,7 @@ def run_loop(path, name, interval, action, args):
                 LOG.warning("%s cycle failed (%s)%s", name, type(exc).__name__, detail)
             # Repeated mailbox errors: back off (up to 10 minutes) instead of logging in every 30 seconds,
             # which can keep Gmail refusing the account.
-            wait = min(interval * 2 ** (failures - 1), 600) if failures > 1 and name in ("mail", "mail_cleanup") else interval
+            wait = min(interval * 2 ** (failures - 1), 600) if failures > 1 and name in ("mail", "mail_cleanup", "maya_list") else interval
             STOP.wait(wait)
     finally:
         state.db.close()
@@ -2460,6 +2564,7 @@ def main():
         LOG.info("Recent report %s status=%s decision=%s delivery=%s", rid, status, decision, delivery)
     state.db.close()
     loops = [("mail", 30, scan, ()),
+             ("maya_list", 60, maya_poll, ()),
              ("holdings", 2, process, (None, None, True)),
              ("analysis", 2, process, (os.environ["GEMINI_MODEL"], os.environ["GEMINI_API_KEY"])),
              ("delivery", 5, deliver, (os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"])),
