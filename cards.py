@@ -12,11 +12,12 @@ import time
 from datetime import datetime, timezone
 
 import requests
+import financials
 import quality
 
 LOG = logging.getLogger("maya")
 VERSION = "company-cards-v5"
-FORMAT = 2  # saved with each card; older cards are rebuilt on the next refresh
+FORMAT = 3  # saved with each card; older cards are rebuilt on the next refresh
 API = "https://maya.tase.co.il/api/v1/companies/"
 FX_URL = "https://www.boi.org.il/PublicApi/GetExchangeRates"
 MONTHS = {m: i for i, m in enumerate(
@@ -38,6 +39,7 @@ COSTS = {
 STOCKS = {
     "assets": ("סך מאזן", (("800",), ("1000",))),
     "equity": ("הון עצמי", (("910",), ("1150",))),
+    "nci": ("מזה זכויות שאינן מקנות שליטה", (("914",),)),
 }
 SYMBOL = {"ILS": "₪", "USD": "$", "EUR": "€", "GBP": "£"}
 
@@ -46,7 +48,9 @@ IMPACT_POLICY = '''
 what: תיאור קצר בעברית, עד 60 תווים; metric: אחד מ-revenue, operating_profit, ebitda, net_profit, cash_flow, deal_value, debt, equity, dividend, expense, capacity_mw, backlog; amount: המספר בלבד בדיוק כפי שהוא כתוב במסמך; amount_high: הקצה העליון אם נכתב טווח, אחרת ריק; scale: one, thousand, million או billion כפי שכתוב במסמך; currency: ILS, USD, EUR או GBP, ריק במגה-ואט; direction: positive או negative לחברה המדווחת; timing: one_time, annual או total (סכום לכמה שנים); years: מספר השנים אם timing הוא total והוא מצוין, אחרת ריק; share: חלק החברה באחוזים רק אם הסכום מתייחס ל-100% מפרויקט או מחברה שאינה בבעלות מלאה, אחרת ריק; status: actual, forecast או conditional.
 deal_value הוא התמורה בעסקה, debt הוא גיוס חוב חדש. אל תרשום תמורת עסקה כרווח או כהכנסה. עלות או חיסכון בהוצאות הם expense. backlog הוא תוספת לצבר הזמנות כספי; הספק של פרויקט חדש הוא capacity_mw. אל תמיר מטבע ואל תחשב אחוזים מול כרטיס החברה: הקוד מאמת את הסכום מול המסמך ומחשב אותם. סכום שלא מופיע במסמך יידחה.
 כרטיס החברה שמצורף לקלט הוא נתוני בסיס רשמיים להערכת גודל האירוע ביחס לחברה. השתמש בו כדי להכריע אם השינוי מהותי, אך אל תציג נתון ממנו כחדש או כחלק מהדיווח.
-בדוח תקופתי, רבעוני או חצי שנתי כלול ב-facts, אם פורסמו ברמת הקבוצה, את הנתונים הבאים בשמות מדויקים אלה: "צבר הזמנות" (בכסף), "צבר בשל" (ב-MW או בכסף; כל הפרויקטים הבשלים, כולל פעילים ובהקמה, לפי הגדרת החברה), "הספק מחובר" (ב-MW) ו-"EBITDA" (רק לשנה מלאה). רשום scope "מאוחד", ב-period את התאריך או התקופה כפי שפורסמו, וב-value את המספר בדיוק כפי שנכתב עם היחידה. הם נשמרים בכרטיס החברה כבסיס לאחוזים בדיווחים הבאים.
+בדוח תקופתי, רבעוני או חצי שנתי כלול ב-facts, אם פורסמו ברמת הקבוצה, את הנתונים הבאים בשמות מדויקים אלה: "צבר הזמנות" (בכסף), "צבר בשל" (ב-MW או בכסף; כל הפרויקטים הבשלים, כולל פעילים ובהקמה, לפי הגדרת החברה), "הספק מחובר" (ב-MW), "הספק בהקמה" (ב-MW) ו-"EBITDA" (רק לשנה מלאה).
+מהדוחות הכספיים המאוחדים כלול גם, כפי שהם כתובים בדוח: "פחת והפחתות" מדוח תזרים המזומנים, בשלוש שורות נפרדות: לתקופה מתחילת השנה, לתקופה המקבילה אשתקד ולשנה הקודמת המלאה, עם period בפורמט 1.1.2026-30.9.2026; "מזומנים ושווי מזומנים" ליום המאזן; "הלוואות מבנקים" ו-"אגרות חוב" ליום המאזן, ואם המאזן מפריד חלויות שוטפות, שורה נפרדת לכל אחת עם המילה "שוטפות" בשם המדד; "חוב פיננסי" רק אם הדוח עצמו מציג סכום כולל; "התחייבויות חכירה"; "השקעות בחברות כלולות" (השקעות המטופלות בשיטת השווי המאזני, ליום המאזן). אל תחבר ואל תחשב שורות בעצמך: הקוד מחבר ומחשב EBITDA, חוב נטו ו-EV.
+תביעות והליכים מהותיים (מביאור התחייבויות תלויות או מדיווח מיידי): כלול ב-facts פריט לכל הליך מהותי עם metric "תביעה: " ותיאור קצר (סוג ההליך והצד שכנגד), value הסכום הנתבע כפי שנכתב, period המועד או שלב ההליך (הוגשה/אושרה כייצוגית/הסתיימה/פשרה), ו-scope "מאוחד". רשום scope "מאוחד", ב-period את התאריך או התקופה כפי שפורסמו, וב-value את המספר בדיוק כפי שנכתב עם היחידה. הם נשמרים בכרטיס החברה כבסיס לאחוזים בדיווחים הבאים.
 '''
 IMPACT_POLICY += '''
 ייחוס סכומים: הוסף לכל impact את scope (company לסכום שכבר מיוחס למדווחת, project לסכום הפרויקט כולו, unknown כשלא ברור) ואת scope_quote (ציטוט רציף ומדויק עד 600 תווים מהמקור שמוכיח את ייחוס הסכום). כשיש שותף או בעלות חלקית, אסור להניח שחלק ריק הוא 100%. ב-project ציין share רק כששיעור הבעלות והקשר לסכום מוכחים באותו ציטוט; ב-company אל תכפיל שוב בחלק הבעלות. אם לא ברור למי התזרים שייך, סמן unknown והשאר את הסכום המדווח בתקציר עם ההסתייגות, ללא יחס לחברה. שיעור מניות שנמכרות אינו שיעור להחלה על תמורה שכבר משולמת למוכרת.
@@ -63,8 +67,8 @@ COMPARE = {
     "net_profit": (("net", True), ("equity", True)),
     "cash_flow": (("cfo", True), ("assets", False)),
     "expense": (("expenses", True), ("operating", True)),
-    "deal_value": (("market_cap", True), ("assets", False)),
-    "debt": (("liabilities", True), ("bonds", False)),
+    "deal_value": (("ev", True), ("market_cap", True), ("assets", False)),
+    "debt": (("net_debt", True), ("liabilities", True), ("bonds", False)),
     "equity": (("equity", True), ("market_cap", False)),
     "dividend": (("market_cap", True), ("net", False)),
     "capacity_mw": (("mw", True), ("mature_mw", False)),
@@ -215,7 +219,7 @@ def ensure(db, issuer, max_age=20 * 3600):
     try:
         card, now = load(db, issuer), time.time()
         if card and card.get("v") == FORMAT and now - card["updated"] < max_age:
-            return card
+            return {**card, "issuer": issuer}
         with db:
             db.execute("INSERT INTO company_cards(issuer,tried) VALUES (?,?) "
                        "ON CONFLICT(issuer) DO UPDATE SET tried=excluded.tried", (issuer, now))
@@ -230,11 +234,12 @@ def ensure(db, issuer, max_age=20 * 3600):
                        (fresh["name"], now, json.dumps(fresh, ensure_ascii=False), issuer))
             db.execute("INSERT OR REPLACE INTO card_periods VALUES (?,?,?)", (issuer, fresh["period"], json.dumps(
                 {k: m["annual"] for k, m in fresh["metrics"].items() if m.get("annual") is not None})))
-        return {**fresh, "updated": now}
+        return {**fresh, "updated": now, "issuer": issuer}
     except Exception as exc:
         LOG.warning("Company card %s not refreshed (%s)", issuer, type(exc).__name__)
         try:
-            return load(db, issuer)
+            old = load(db, issuer)
+            return {**old, "issuer": issuer} if old else None
         except Exception:
             return None
 
@@ -250,47 +255,6 @@ def refresh_one(state):
         (now - 86400, f'"v": {FORMAT}', now - 6 * 3600)).fetchone()
     if row:
         ensure(state.db, row[0], max_age=0)
-
-
-def enrich_one(state, read_sources):
-    """Read an already-known periodic source solely to enrich company memory.
-
-    No model dispatch, report replay, jobs/outbox writes, or provider cost. One
-    report per call, only while the input queue is idle; failures back off a day.
-    """
-    if state.db.execute("SELECT 1 FROM jobs WHERE status='pending' LIMIT 1").fetchone():
-        return
-    rows = state.db.execute(
-        "SELECT c.issuer,c.id,j.subject,c.facts FROM company_reports c JOIN jobs j ON j.id=c.id "
-        "LEFT JOIN card_enrichment e ON e.issuer=c.issuer AND e.rid=c.id "
-        "WHERE j.status='done' AND (j.subject LIKE '%רבעון%' OR j.subject LIKE '%שנתי%' "
-        "OR j.subject LIKE '%תקופתי%' OR j.subject LIKE '%חצי%') "
-        "AND (e.rid IS NULL OR (e.status='unavailable' AND e.tried<?)) "
-        "ORDER BY CAST(c.id AS INTEGER) DESC LIMIT 200", (time.time()-86400,)).fetchall()
-    for issuer, rid, title, encoded in rows:
-        period = report_period(title)
-        if not period:
-            continue
-        state.db.execute("INSERT OR REPLACE INTO card_enrichment VALUES (?,?,?,?,?)",
-                         (issuer, rid, "unavailable", 0, time.time()))
-        state.db.commit()
-        try:
-            index = read_sources(rid, issuer)
-            facts = quality.seed_facts(json.loads(encoded), index)
-            quality.remember(state.db, issuer, rid, facts)
-            # Only independently rechecked current-period group figures may
-            # become automatic denominators. Segment and forecast facts remain separate.
-            text = "\n".join(index.values())
-            save_kpis(state.db, issuer, rid, title, facts, text)
-            with state.db:
-                state.db.execute("UPDATE card_enrichment SET status='checked',facts=? WHERE issuer=? AND rid=?",
-                                 (len(facts), issuer, rid))
-            LOG.info("Company baseline enriched issuer=%s report=%s verified_facts=%d source_pages=%d; no analysis or delivery",
-                     issuer, rid, len(facts), len(index))
-        except Exception as exc:
-            LOG.warning("Company baseline enrichment unavailable issuer=%s report=%s exception=%s",
-                        issuer, rid, type(exc).__name__)
-        return
 
 
 def rates(db):
@@ -341,7 +305,7 @@ def verified(amount, currency, text):
             if divisor > 1 and not re.search(UNIT_WORDS[divisor], near, re.I):
                 # Tables state their unit once, in the header. Small round numbers prove nothing there.
                 if divisor == 1e9 or (number < 100 and number == int(number)) or not re.search(
-                        r"באלפי|in thousands" if divisor == 1e3 else r"במיליוני|במליוני|in millions", text, re.I):
+                        r"באלפי|אלפי ש|אלפי דולר|in thousands" if divisor == 1e3 else r"במיליוני|במליוני|מיליוני ש|מיליוני דולר|in millions", text, re.I):
                     continue
             found = {c for c, words in CURRENCY_WORDS.items() if re.search(words, near)}
             if found and currency not in found:
@@ -399,8 +363,16 @@ def fact_bases(facts, fx):
 
 
 KPIS = {"backlog": ("צבר הזמנות", r"צבר (?:ה)?(?:הזמנות|עבודות)"), "mature": ("צבר בשל", r"צבר (?:ה)?(?:פרויקטים )?(?:ה)?בשל"),
-        "mw": ("הספק מחובר", r"הספק מחובר"), "ebitda": ("EBITDA", r"EBITDA")}
-KPI_LABELS = {"backlog": "מצבר ההזמנות", "mature": "מהצבר הבשל", "mature_mw": "מהצבר הבשל", "mw": "מההספק המחובר", "ebitda": "מה-EBITDA"}
+        "mw": ("הספק מחובר", r"הספק (?:ה)?מחובר"), "mw_build": ("הספק בהקמה", r"הספק (?:ה)?(?:ב)?הקמה"),
+        "ebitda": ("EBITDA", r"EBITDA"), "da": ("פחת והפחתות", r"פחת (?:ו)?(?:ה)?הפחתות"),
+        "cash": ("מזומנים ופיקדונות", r"מזומנים"), "debt": ("חוב פיננסי", r"חוב פיננסי(?! נטו)"),
+        "bank_loans": ("הלוואות מבנקים", r"הלוואות (?:מ)?(?:ה)?בנקים|אשראי (?:מ)?תאגידים בנקאיים|הלוואות ואשראי"),
+        "bonds": ("אגרות חוב", r"אגרות חוב|אג\"ח"),
+        "associates": ("השקעות בחברות כלולות", r"השקע(?:ות|ה) (?:ב)?(?:חברות |ישויות )?(?:מוחזקות|כלולות|המטופלות)|(?:חברות )?(?:מוחזקות|כלולות) (?:בשיטת|המטופלות)"),
+        "leases": ("התחייבויות חכירה", r"התחייבויות (?:בגין )?חכיר")}
+KPI_LABELS = {"backlog": "מצבר ההזמנות", "mature": "מהצבר הבשל", "mature_mw": "מהצבר הבשל", "mw": "מההספק המחובר",
+              "mw_build": "מההספק בהקמה", "ebitda": "מה-EBITDA"}
+PROFILE_KPIS = ("da", "cash", "debt", "leases", "bank_loans", "bank_loans_current", "bonds", "bonds_current", "associates")
 
 
 def report_period(title):
@@ -438,14 +410,23 @@ def save_kpis(db, issuer, rid, title, facts, text):
     for fact in facts or []:
         metric, value, when, scope = (BIDI.sub("", str(fact.get(k) or "")).strip() for k in ("metric", "value", "period", "scope"))
         kpi = next((k for k, (_, words) in KPIS.items() if re.match(words, metric, re.I)), None)
-        if not kpi or kpi in saved or "%" in value or not re.search(r"מאוחד|קבוצ|כלל החברה", scope) \
+        if not kpi or "%" in value or (scope and not re.search(r"מאוחד|קבוצ|כלל החברה", scope)) \
                 or re.search(r"תחזית|צפוי|יעד|מגזר|פרויקט|חברת בת|forecast|guidance", metric + when + scope, re.I):
             continue
-        named = _fact_month(when)
-        # EBITDA is a full-year figure; the others are balances on the report's date.
-        if named != period and (kpi == "ebitda" or not period <= named <= latest):
+        named = _fact_month(when) or period
+        if kpi == "da":
+            # Depreciation from the start of the year: this period, the same period last year and last full year.
+            if named not in (period, f"{year - 1}-{month:02d}", f"{year - 1}-12"):
+                continue
+        elif kpi == "ebitda":
+            # EBITDA is a full-year figure.
+            if named != period or month != 12 or re.search(r"רבעון|Q\d", when):
+                continue
+        elif not period <= named <= latest:
             continue
-        if kpi == "ebitda" and (month != 12 or re.search(r"רבעון|Q\d", when)):
+        else:
+            named = period
+        if (kpi + ("_current" if re.search(r"שוטפ|חלויות", metric) else ""), named) in saved:
             continue
         number, currency = _fact_value(value)
         if not number or number <= 0:
@@ -453,30 +434,48 @@ def save_kpis(db, issuer, rid, title, facts, text):
         if re.search(r"MWh|GWh|שעה", value, re.I):
             continue
         if re.search(r"MW|GW|מגה|ג'?יגה", value):
-            if kpi not in ("mw", "mature"):
+            if kpi not in ("mw", "mature", "mw_build"):
                 continue
             big = re.search(r"GW|ג'?יגה", value)
             raw, currency = _num(re.search(r"\d[\d,]*(?:\.\d+)?", value)[0]), ""
             if not any(re.search(r"GW(?!h)|ג'?יגה" if big else r"MW(?!h)|מגה", text[max(0, a - 60):b + 60]) for a, b in _spots(raw, text)):
                 continue
-            number, name = raw * (1000 if big else 1), "mature_mw" if kpi == "mature" else "mw"
-        elif kpi == "mw" or not currency or not verified(number, currency, text):
+            number, name = raw * (1000 if big else 1), "mature_mw" if kpi == "mature" else kpi
+        elif kpi in ("mw", "mw_build") or not currency or not verified(number, currency, text):
             continue
         else:
-            name = kpi
+            name = kpi + ("_current" if kpi in ("bank_loans", "bonds") and re.search(r"שוטפ|חלויות", metric) else "")
         with db:
-            db.execute("INSERT OR REPLACE INTO card_kpis VALUES (?,?,?,?,?,?,?,?)", (str(issuer), name, period, number, currency,
+            db.execute("INSERT OR REPLACE INTO card_kpis VALUES (?,?,?,?,?,?,?,?)", (str(issuer), name, named, number, currency,
                        value[:80], str(rid), str(fact.get("source") or "")[:350]))
-        saved.append(kpi)
+        saved.append((name, named))
     if saved:
-        LOG.info("Report %s card_kpis issuer=%s period=%s saved=%s", rid, issuer, period, ",".join(saved))
-    return saved
+        LOG.info("Report %s card_kpis issuer=%s period=%s saved=%s", rid, issuer, period, ",".join(f"{k}@{p}" for k, p in saved))
+    return list(dict.fromkeys("mature" if k == "mature_mw" else k.removesuffix("_current") for k, _ in saved))
 
 
 def kpis(db, issuer):
     """The newest saved figure of each kind: {'backlog': {'value', 'currency', 'period', 'shown'}}."""
     return {k: {"value": v, "currency": c, "period": p, "shown": s} for k, v, c, p, s in db.execute(
-        "SELECT kpi,value,currency,period,shown FROM card_kpis WHERE issuer=? ORDER BY period", (str(issuer),))}
+        "SELECT kpi,value,currency,period,shown FROM card_kpis WHERE issuer=? ORDER BY period", (str(issuer),))
+        if k not in PROFILE_KPIS}
+
+
+def profile(db, card, fx):
+    """The company's financial profile: from its inline XBRL, or else from figures read in its latest PDF report."""
+    issuer = card.get("issuer") if card else None
+    if not card or not issuer:
+        return None
+    structured = financials.load(db, issuer)
+    try:
+        rows = db.execute("SELECT kpi,period,value,currency FROM card_kpis WHERE issuer=? AND kpi IN (?,?,?,?,?,?,?,?,?)",
+                          (str(issuer), *PROFILE_KPIS)).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    from_pdf = financials.from_report_figures(card, rows, fx) if rows else None
+    if structured and (not from_pdf or structured["report_date"][:7] >= from_pdf["report_date"]):
+        return structured
+    return from_pdf or structured
 
 
 def kpi_bases(saved, fx):
@@ -491,6 +490,13 @@ def kpi_bases(saved, fx):
 def baselines(card, facts, fx, saved=None):
     """Baseline -> (value in shekels, Hebrew label). Loss-making or near-zero profit is no basis for a percentage."""
     result = {**fact_bases(facts, fx), **kpi_bases(saved, fx)}
+    measured = financials.measures(card.get("fin"), card, fx)
+    if measured.get("ebitda", 0) > 0:
+        result["ebitda"] = (measured["ebitda"], "מה-EBITDA ב-12 חודשים")
+    if measured.get("ev", 0) > 0:
+        result["ev"] = (measured["ev"], "משווי הפעילות (EV)")
+    if measured.get("net_debt", 0) > 0:
+        result["net_debt"] = (measured["net_debt"], "מהחוב הפיננסי נטו")
     rate, metrics = fx.get(card["currency"]), card["metrics"]
     if card.get("market_cap"):
         result["market_cap"] = (card["market_cap"], "משווי השוק")
@@ -578,7 +584,7 @@ def quantify(card, impacts, text, facts, fx, saved=None, missing=""):
     if not card or not impacts:
         return []
     text = re.sub(r"(?<=\d),(?=\d{3})", "", BIDI.sub("", text))
-    bases, result = baselines(card, facts, fx, saved), []
+    bases, result, found = baselines(card, facts, fx, saved), [], {}
     for row in clean(impacts):
         low, high = abs(_num(row["amount"])), abs(_num(row["amount_high"]) or 0)
         scale, currency, share, years = SCALE.get(row["scale"], 1), row["currency"], _num(row["share"]), _num(row["years"])
@@ -607,6 +613,9 @@ def quantify(card, impacts, text, facts, fx, saved=None, missing=""):
             LOG.info("Impact comparison unavailable metric=%s reason=unverified_duration", row["metric"])
             continue
         yearly = amount / years if spread else amount
+        rate = 1 if row["metric"] == "capacity_mw" else fx[currency]
+        found.setdefault(row["metric"], {"shekels": amount * rate,
+                                         "annual": yearly * rate if row["timing"] == "annual" or spread else None})
         ratios = []
         for base, counts in COMPARE[row["metric"]]:
             if base in bases:
@@ -636,8 +645,24 @@ def quantify(card, impacts, text, facts, fx, saved=None, missing=""):
             notes.append("תחזית")
         result.append({"what": row["what"], "metric": row["metric"], "amount": shown, "notes": notes,
                        "negative": row["direction"] == "negative", "ratios": ratios, "pct": max(main)})
+    deal_multiple(result, found, card, fx)
     # A token amount next to a real one is noise.
     return [i for i in result if i["pct"] >= 0.1] or result[:1]
+
+
+def deal_multiple(items, found, card, fx):
+    """A deal with a stated price and stated annual EBITDA (both verified in the filing): its multiple next to
+    the company's own EV/EBITDA."""
+    deal = next((i for i in items if i["metric"] == "deal_value"), None)
+    price, profit = (found.get("deal_value") or {}).get("shekels"), (found.get("ebitda") or {}).get("annual")
+    if not deal or not price or not profit or profit <= 0:
+        return
+    multiple = price / profit
+    company = financials.measures(card.get("fin"), card, fx).get("ev_ebitda")
+    note = f"מכפיל העסקה ≈ {multiple:.1f} EBITDA שנתי"
+    if company and company > 0:
+        note += f", לעומת EV/EBITDA של החברה {company:.1f}"
+    deal["notes"].append(note)
 
 
 def match_issuer(issuers, subject):
@@ -772,6 +797,12 @@ def card_text(db, issuer, card, facts=(), heading=""):
             lines.append(f"• {m['label']}: {money(m['current'], symbol)}")
     if card.get("bonds"):
         lines.append(f'• אג"ח סחיר, שווי שוק: {money(card["bonds"])}')
+    try:
+        fx = rates(db)
+    except Exception:
+        fx = {"ILS": 1.0}
+    fin = card.get("fin") or profile(db, {**card, "issuer": issuer}, fx)
+    lines += financials.text_lines(fin, card, fx, money)
     for key, row in kpis(db, issuer).items():
         lines.append(f"• {KPIS[key.removesuffix('_mw') if key == 'mature_mw' else key][0]}: {row['shown']} ({row['period'][5:]}.{row['period'][:4]})")
     extra, seen = [], set()
@@ -782,10 +813,36 @@ def card_text(db, issuer, card, facts=(), heading=""):
     if extra:
         lines += ["מדדים מדיווחים קודמים:"] + extra
     lines.append(quality.context(db, issuer))
+    lines += claims(db, issuer)
     past = history(db, issuer)
     if past:
         lines += ["אירועים שנמדדו ומה קרה מאז (השינוי כולל גם גורמים אחרים):"] + ["• " + x for x in past]
     return "\n".join(x for x in lines if x)
+
+
+CLAIM = re.compile(r"תביע|ייצוגית|הליך משפטי|הליכים משפטיים|בוררות|כתב אישום|חקירה", re.I)
+
+
+def claims(db, issuer, limit=5):
+    """Legal proceedings the company reported, newest first, as figures found in the filings."""
+    lines, seen = [], set()
+    try:
+        rows = db.execute("SELECT id,facts FROM company_reports WHERE issuer=? ORDER BY CAST(id AS INTEGER) DESC LIMIT 120",
+                          (str(issuer),)).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    for rid, encoded in rows:
+        try:
+            facts = json.loads(encoded)
+        except (TypeError, ValueError):
+            continue
+        for fact in facts if isinstance(facts, list) else []:
+            metric = str((fact or {}).get("metric") or "")
+            if not CLAIM.search(metric) or metric in seen or len(lines) >= limit:
+                continue
+            seen.add(metric)
+            lines.append(f"• {metric[:120]}: {str(fact.get('value') or '')[:80]} ({str(fact.get('period') or '')[:40]}; דיווח {rid})")
+    return (["תביעות והליכים שדווחו:"] + lines) if lines else []
 
 
 def reports_text(db, issuer, symbol, limit=6):

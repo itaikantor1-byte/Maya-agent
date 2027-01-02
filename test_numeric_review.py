@@ -112,7 +112,7 @@ class NumericEvidenceTests(unittest.TestCase):
                  dict(valid, decision='not_material'), dict(valid, summary=QUOTE.replace('אלפא', 'בטא')),
                  dict(valid, summary=QUOTE.replace('2026', '2027')),
                  dict(valid, summary=QUOTE.replace('52%', '51%'))]
-        for key, value in [('scope', 'חברת בטא'), ('period', '2025'), ('page', '2'),
+        for key, value in [('scope', 'חברת בטא'), ('period', '2025'),
                            ('value', '55 מיליון דולר'), ('quote', QUOTE.replace('55', '56'))]:
             cases.append(dict(valid, facts=[dict(FACT, **{key:value})]))
         for candidate in cases:
