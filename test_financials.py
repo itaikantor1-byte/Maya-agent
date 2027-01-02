@@ -63,6 +63,22 @@ class ParseTests(unittest.TestCase):
         self.assertIn("EV/EBITDA", lines)
         self.assertIn("חוב פיננסי נטו", lines)
 
+    def test_ev_adds_minority_interests_and_removes_associates(self):
+        data = filing().replace(b"</html>", (ix("NoncontrollingInterests", "now", "100", bs=True)
+                                              + ix("InvestmentsAccountedForUsingEquityMethod", "now", "60", bs=True)
+                                              + "</html>").encode())
+        p = financials.profile(*financials.parse(data))
+        self.assertEqual((p["nci"], p["associates"]), (100e3, 60e3))
+        m = financials.measures(p, CARD, {"ILS": 1.0})
+        self.assertAlmostEqual(m["ev"], 1_000_000_000 + 290e3 + 100e3 - 60e3)
+        text = "\n".join(financials.text_lines(p, CARD, {"ILS": 1.0}, cards.money))
+        self.assertIn("EV = שווי שוק + חוב נטו + זכויות שאינן מקנות שליטה − השקעות בחברות כלולות", text)
+
+    def test_minority_interests_from_maya_when_the_report_lacks_them(self):
+        p = financials.profile(*financials.parse(filing()))
+        card = dict(CARD, metrics={**CARD["metrics"], "nci": {"label": "nci", "current": 5e6}})
+        self.assertAlmostEqual(financials.measures(p, card, {"ILS": 1.0})["ev"], 1_000_000_000 + 290e3 + 5e6)
+
     def test_no_ebitda_or_ev_for_banks_and_no_ebitda_for_real_estate(self):
         facts, currency = financials.parse(filing())
         p = financials.profile(facts, currency)

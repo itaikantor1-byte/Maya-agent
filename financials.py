@@ -32,6 +32,10 @@ FLOWS = {"revenue": ("Revenue",), "operating": ("ProfitLossFromOperatingActiviti
                    "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"),
          "finance_cost": ("FinanceCosts",)}
 CASH = ("CashAndCashEquivalents", "ShorttermDepositsNotClassifiedAsCashEquivalents", "CurrentDepositsNotClassifiedAsCashEquivalents")
+NCI = ("NoncontrollingInterests",)
+ASSOCIATES = ("InvestmentsAccountedForUsingEquityMethod",
+              ("InvestmentsInAssociatesAccountedForUsingEquityMethod", "InvestmentsInJointVenturesAccountedForUsingEquityMethod"),
+              "InvestmentsInAssociatesAccountedForUsingEquityMethod", "InvestmentsInJointVenturesAccountedForUsingEquityMethod")
 LEASES = (("CurrentLeaseLiabilities", "NoncurrentLeaseLiabilities"), "LeaseLiabilities", "NoncurrentLeaseLiabilities", "CurrentLeaseLiabilities")
 DEBT_NAME = re.compile(r"Borrowings|LoansReceived|BankLoans|BondsIssued|Debentures|NotesAndDebentures|CommercialPaper|LoansFromBanks|Bonds$", re.I)
 NOT_DEBT = re.compile(r"Lease|Receivable|MadeTo|Given|Granted|Proceeds|Repayment|Interest(?!Bearing)|Cost|Expense|Income|Held|Investment|Asset|FairValue|Adjustment|Increase|Decrease", re.I)
@@ -225,6 +229,8 @@ def profile(facts, currency):
     gross, lines = debt(facts, p["report"])
     out["debt"], out["debt_lines"] = gross, lines
     out["leases"] = _value(facts, LEASES, p["report"], instant=True)
+    out["nci"] = _value(facts, NCI, p["report"], instant=True)
+    out["associates"] = _value(facts, ASSOCIATES, p["report"], instant=True)
     if gross is not None:
         out["net_debt"] = gross - (cash or 0)
     if "cfo" in out and "capex" in out and "ttm" in out["cfo"] and "ttm" in out["capex"]:
@@ -376,8 +382,21 @@ def measures(fin, card, fx):
         result["ebitda"] = ebitda * rate
     if fin.get("net_debt") is not None and not FINANCIAL_BRANCH.search(branch):
         result["net_debt"] = fin["net_debt"] * rate
+        # Consolidated EBITDA includes 100% of subsidiaries: add the minority's share (book value) to EV,
+        # and take out investments accounted for by the equity method, whose profit is outside EBITDA.
+        nci = fin.get("nci")
+        if nci is not None:
+            nci *= rate
+        else:
+            card_nci = (card.get("metrics") or {}).get("nci", {}).get("current")
+            card_rate = 1.0 if card.get("currency") == "ILS" else fx.get(card.get("currency"))
+            nci = card_nci * card_rate if card_nci is not None and card_rate else None
+        if nci and nci > 0:
+            result["nci"] = nci
+        if fin.get("associates") and fin["associates"] > 0:
+            result["associates"] = fin["associates"] * rate
         if card.get("market_cap"):
-            result["ev"] = card["market_cap"] + result["net_debt"]
+            result["ev"] = card["market_cap"] + result["net_debt"] + result.get("nci", 0) - result.get("associates", 0)
             if usable and ebitda > 0:
                 result["ev_ebitda"] = result["ev"] / result["ebitda"]
         if usable and ebitda > 0:
@@ -416,7 +435,7 @@ def from_report_figures(card, rows, fx):
         if "ttm" in da and rate and card.get("period") == period and operating.get("basis") == "ttm" \
                 and operating.get("annual") is not None:
             out["ebitda"] = {"ttm": operating["annual"] * rate + da["ttm"]}
-    for key in ("cash", "debt", "leases"):
+    for key in ("cash", "debt", "leases", "associates"):
         if (key, period) in table:
             out[key] = table[key, period]
     parts = [table[k, period] for k in ("bank_loans", "bank_loans_current", "bonds", "bonds_current") if (k, period) in table]
@@ -451,8 +470,14 @@ def text_lines(fin, card, fx, money):
                        ("leases", "התחייבויות חכירה"), ("net_debt", "חוב פיננסי נטו")):
         if fin.get(key) is not None:
             lines.append(f"• {label}: {money(fin[key], symbol)}")
+    if "nci" in m:
+        lines.append(f"• זכויות שאינן מקנות שליטה (ערך במאזן): {money(m['nci'])}")
+    if "associates" in m:
+        lines.append(f"• השקעות בחברות כלולות (שווי מאזני): {money(m['associates'])}")
     if "ev" in m:
-        lines.append(f"• שווי פעילות (EV = שווי שוק + חוב נטו): {money(m['ev'])}")
+        parts = "שווי שוק + חוב נטו" + (" + זכויות שאינן מקנות שליטה" if "nci" in m else "") \
+            + (" − השקעות בחברות כלולות" if "associates" in m else "")
+        lines.append(f"• שווי פעילות (EV = {parts}): {money(m['ev'])}")
     if "ev_ebitda" in m:
         lines.append(f"• EV/EBITDA: {m['ev_ebitda']:.1f}")
     if "net_debt_ebitda" in m:
