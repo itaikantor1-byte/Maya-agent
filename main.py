@@ -1379,7 +1379,9 @@ def alert_text(a, url, docs, subject=""):
             + (f"🏷️ סקטור: {sector}\n" if sector else "") + f"{a['reported_at']}\n\n"
             f"תקציר נאמן (לא ציטוט מלא):\n{a['summary']}\n\n"
             f"{heading}:\n{a['importance']}\n\n")
-    tail = (f"השפעה: {a['impact']} | ביטחון: {a['confidence']}\n"
+    warning = (a.get("quality_warning") or "").strip()
+    tail = ((f"⚠️ {warning}\n" if warning else "")
+            + f"השפעה: {a['impact']} | ביטחון: {a['confidence']}\n"
             + (f"מידע חסר ותנאים: {missing}\n" if missing else "") + f"\n{url}\n" + "\n".join(docs[:2]))
     quant = (a.get("quant") or "").strip()
     full = head + (quant + "\n\n" if quant else "") + tail
@@ -1673,6 +1675,10 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
     # A new periodic report changes the baseline itself: look again soon instead of once a day.
     card_issuer = issuer or cards.match_issuer(context.get("issuers"), subject[0] if subject else "")
     card = cards.ensure(state.db, card_issuer, 900 if financial_review else 20 * 3600) if card_issuer else None
+    try:
+        quality.FX = cards.rates(state.db)
+    except Exception:
+        quality.FX = {}
     if card:
         parts.insert(0, {"text": cards.card_text(state.db, card_issuer, card,
             heading="כרטיס חברה, נתוני בסיס רשמיים ממאיה שאינם חלק מהדיווח: " + card["name"])})
@@ -1779,9 +1785,25 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
                     draft["event"] = event
                 state.set("numeric_review:" + rid, json.dumps(draft, ensure_ascii=False))
             raise WorkDeferred(2)
-        a["decision"] = "unknown"
-        a["quality_unresolved"] = True
-        a["missing"] = "לא הושלמה בקרת ראיות וקשר לחברה לאחר בדיקה נוספת."
+        if a["decision"] == "material":
+            # One review is spent. A material report is still sent on time, marked,
+            # instead of silently becoming unverified because of a derived number.
+            notes = []
+            if unmatched:
+                notes.append("מספרים שלא נמצאו במסמך ויש לבדוק ידנית: " + ", ".join(
+                    quality.display_quantity(q) for q in unmatched[:6]))
+            other = [p for p in problems if p != "unsupported_quantity"]
+            if other:
+                notes.append("בקרת איכות לא הושלמה: " + ", ".join(other))
+            a["quality_warning"] = "; ".join(notes)
+            LOG.warning("Report %s quality_fallback decision=material problems=%s", rid, ",".join(problems))
+        elif a["decision"] in ("not_material", "duplicate") and set(problems) == {"unsupported_quantity"}:
+            # No alert is sent either way; an unmatched number does not change the classification.
+            LOG.info("Report %s quality_fallback decision=%s problems=unsupported_quantity", rid, a["decision"])
+        else:
+            a["decision"] = "unknown"
+            a["quality_unresolved"] = True
+            a["missing"] = "לא הושלמה בקרת ראיות וקשר לחברה לאחר בדיקה נוספת."
     if a["decision"] == "unknown" and quality_review:
         a["quality_unresolved"] = True
     # The current report has consumed its one publication review. Retain no

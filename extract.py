@@ -303,6 +303,44 @@ def restore_displaced_unit_commas(text, layout):
     return DISPLACED_UNIT_COMMA.sub(replace, text)
 
 
+# Some Hebrew PDF fonts map the letter nun to "ð" and emit each line in
+# visual (reversed) order. Words then start with final letters (םןץףך),
+# which never happens in normal Hebrew. Detect that and rebuild the page
+# from pypdf's layout view, reversing each column segment back to reading order.
+FINAL_START = re.compile(r"(?<![\w])[םןץףך][א-ת]")
+FINAL_END = re.compile(r"[א-ת][םןץףך](?![\w])")
+LTR_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.,/:\-%+]*[A-Za-z0-9%]|[A-Za-z0-9]")
+
+
+def visual_hebrew(text):
+    return len(FINAL_START.findall(text)) > max(3, len(FINAL_END.findall(text)))
+
+
+def hebrew_order_score(text):
+    """Higher means closer to normal reading order."""
+    return len(FINAL_END.findall(text)) - len(FINAL_START.findall(text))
+
+
+def _logical_segment(segment):
+    r = LTR_RUN.sub(lambda m: m.group(0)[::-1], segment[::-1])
+    return r.translate(str.maketrans("()[]{}<>", ")(][}{><"))
+
+
+def logical_hebrew(layout):
+    lines = []
+    for line in layout.split("\n"):
+        if not re.search(r"[א-ת]", line):
+            lines.append(line.strip())
+            continue
+        segments = [seg for seg in re.split(r"\s{3,}", line.strip()) if seg]
+        lines.append("   ".join(_logical_segment(seg) for seg in reversed(segments)))
+    return "\n".join(lines)
+
+
+def repair_hebrew(text):
+    return text.replace("ð", "נ") if re.search(r"[א-ת]", text) else text
+
+
 def pdf_pages(part):
     """Text of every extracted iXBRL/PDF page; None for unreadable/scanned PDFs."""
     if "_text_pages" in part:
@@ -325,7 +363,14 @@ def pdf_pages(part):
                 except Exception:
                     # Preserve original evidence if the corroborating view fails.
                     pass
-            pages.append(text)
+            if "ð" in text or visual_hebrew(text):
+                try:
+                    rebuilt = logical_hebrew(page.extract_text(extraction_mode="layout") or "")
+                    if rebuilt.strip() and hebrew_order_score(rebuilt) > hebrew_order_score(text):
+                        text = rebuilt
+                except Exception:
+                    pass
+            pages.append(repair_hebrew(text))
     except Exception:
         return None
     readable = sum(len(re.sub(r"\s", "", p)) >= 40 for p in pages)

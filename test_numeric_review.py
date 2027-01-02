@@ -208,8 +208,11 @@ class NumericPipelineTests(unittest.TestCase):
             main.process(self.state, 'fixture', 'fixture')
             main.process(self.state, 'fixture', 'fixture')
         self.assertEqual(model.call_count, 2)
-        self.assertEqual(self.state.db.execute("SELECT status FROM jobs WHERE id='50'").fetchone()[0], 'unverified')
-        self.assertEqual(self.state.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+        # The erased draft is not accepted; the material report is still sent,
+        # with the unmatched amount named for manual checking.
+        self.assertEqual(self.state.db.execute("SELECT status FROM jobs WHERE id='50'").fetchone()[0], 'done')
+        text = self.state.db.execute('SELECT text FROM outbox').fetchone()[0]
+        self.assertIn('⚠️ מספרים שלא נמצאו במסמך ויש לבדוק ידנית: 56 מיליון €', text)
         self.assertIsNone(self.state.get('numeric_review:50'))
 
 
