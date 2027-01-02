@@ -25,6 +25,7 @@ import requests
 from bs4 import BeautifulSoup
 
 import cards
+import financials
 import extract
 import rules
 import economics
@@ -178,6 +179,7 @@ class State:
         ''')
         self.db.commit()
         cards.init(self.db)
+        financials.init(self.db)
 
     def get(self, key):
         r = self.db.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
@@ -1409,43 +1411,8 @@ def company_context(state, issuer, rid):
         "SELECT id,summary,facts,decision FROM company_reports WHERE issuer=? AND CAST(id AS INTEGER)<? "
         "ORDER BY CAST(id AS INTEGER) DESC LIMIT 50", (issuer, int(rid))).fetchall()
     history = {i: summary for i, summary, _, decision in rows if decision == "material"}
-    # Legacy model facts had only a URL, not a verified quote. They may be
-    # rechecked by the idle enrichment loop, never promoted blindly.
+    # Facts whose number was found in the cited filing (quality.verify_facts).
     return history, quality.history_facts(state.db, issuer, rid)[:36]
-
-
-def read_company_baseline(rid, issuer):
-    """Read official attachments for memory only, without analysis, replay or delivery.
-
-    API-only, at most two PDFs plus the form; each file uses existing byte and
-    timeout limits. No browser/document lock: new input retains its own worker.
-    """
-    context = {}
-    urls = api_documents("https://maya.tase.co.il/reports/details/" + rid, context)
-    if context.get("issuer") != issuer:
-        raise ValueError("issuer mismatch")
-    ordered = sorted(urls, key=lambda u: (not u.lower().endswith(".pdf"), u))[:3]
-    parts, total = [], 0
-    for url in ordered:
-        if STOP.is_set():
-            break
-        try:
-            part = download(url)
-        except DocumentTooLarge:
-            continue
-        total += len(json.dumps(part))
-        if total > 18 * 1024 * 1024:
-            break
-        parts.extend([{"text": "מקור: " + url}, part])
-    compact, _ = extract.compact_parts(parts, 150000)
-    index = quality.pages(compact)
-    if not index:
-        raise ValueError("no readable source pages")
-    return index
-
-
-def enrich_company_memory(state):
-    cards.enrich_one(state, read_company_baseline)
 
 
 def verified_adjustment(title, parts, previous, report_date):
@@ -1679,6 +1646,8 @@ def evaluate(state, rid, url, model, key, historical=False, documents_only=False
         quality.FX = cards.rates(state.db)
     except Exception:
         quality.FX = {}
+    if card:
+        card["fin"] = cards.profile(state.db, card, quality.FX or {"ILS": 1.0})
     if card:
         parts.insert(0, {"text": cards.card_text(state.db, card_issuer, card,
             heading="כרטיס חברה, נתוני בסיס רשמיים ממאיה שאינם חלק מהדיווח: " + card["name"])})
@@ -2157,6 +2126,7 @@ def health(state, window=86400):
         "gemini_requests_today": {k.split(":used:")[0]: int(v) for k, v in state.db.execute(
             "SELECT k,v FROM meta WHERE k LIKE ?", ("%:used:" + str(int((now - 8 * 3600) // 86400)),))},
         "company_cards": cards.status(state.db),
+        "company_financials": financials.status(state.db),
         "provider_cooldown_seconds": {k[:-7]: max(0, round(float(v) - now)) for k, v in state.db.execute(
             "SELECT k,v FROM meta WHERE k LIKE '%\\_resume' ESCAPE '\\'") if float(v) > now},
     }
@@ -2467,7 +2437,7 @@ def main():
              ("subscription_delivery", 5, subscribers.deliver, (os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"], MAX_ALERT_AGE)),
              ("mail_watchdog", 60, mail_watchdog, (os.environ["TELEGRAM_CHAT_ID"],)),
              ("cards", 45, cards.refresh_one, ()),
-             ("company_memory", 90, enrich_company_memory, ()),
+             ("financials", 120, financials.refresh_one, ()),
              ("health", 1800, log_health, ()),
              ("mail_cleanup", 120, trash_sent_mail, ())]
     workers = [threading.Thread(target=run_loop, args=(os.environ["STATE_DB"], *loop),

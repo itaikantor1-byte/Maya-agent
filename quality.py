@@ -24,7 +24,7 @@ STAGES = {
 POLICY = '''
 בקרת איכות וקשר לחברה:
 בשדות source של facts ו-event העתק את כתובת ה-URL המלאה והמדויקת משורת "מקור: " של המסמך בקלט, ללא המילה מקור, ללא שם קובץ בלבד וללא כתובת אתר המופיעה בתוך הדוח. quote יועתק מאותו מסמך ו-page מאותו עמוד. מקור שלא נכלל בקלט אינו קביל.
-ב-facts כלול עד 20 עובדות מספריות מרכזיות מהמקור הנוכחי, לרבות נתוני השוואה, ועוד 3–5 מדדים ענפיים אם פורסמו. לכל עובדה השדות metric,value,period,scope,source,page,quote. quote הוא קטע קצר ומדויק מהמקור (עד 500 תווים), לא הסבר שלך. page הוא מספר עמוד PDF לפי הסימון בקלט, או HTML במסמך HTML. יש לשמר את כותרות הטבלה הקובעות יחידות ותקופה. אל תמציא ציטוט. שמור נתונים של מגזר/פרויקט בנפרד מהמאוחד. תחזית תסומן בשם המדד ובתקופת יעד.
+ב-facts כלול עד 20 עובדות מספריות מרכזיות מהמקור הנוכחי, לרבות נתוני השוואה, ועוד 3–5 מדדים ענפיים אם פורסמו. לכל עובדה השדות metric,value,period,scope,source,page,quote. quote הוא קטע קצר ומדויק מהמקור (עד 500 תווים), לא הסבר שלך. page הוא מספר עמוד PDF לפי הסימון בקלט, או HTML במסמך HTML. יש לשמר את כותרות הטבלה הקובעות יחידות ותקופה. אל תמציא ציטוט. שמור נתונים של מגזר/פרויקט בנפרד מהמאוחד. תחזית תסומן בשם המדד ובתקופת יעד. value יכיל את המספר כפי שהוא כתוב במסמך עם היחידה מכותרת הטבלה.
 כל סכום, שיעור והספק מרכזיים בתקציר ובנימוק חייבים להיתמך בעובדה מצוטטת או בנתון הבסיס הרשמי שסופק. אל תחשב אחוזי גודל או צמיחה בטקסט: הקוד מחשב השוואות כאשר יש בסיס עקבי. אחוז שפורסם במקור מותר עם עובדה מצוטטת. אין להמיר מטבע בטקסט או להשתמש בנתון היסטורי כאילו הוא חדש. נתון שלא ניתן לאמת יושמט מהקביעה ויצוין כחסר אם דרוש להבנתה.
 importance של התראה מהותית יכיל ארבעה חלקים קצרים עם התוויות: חדש: מה נוסף לעומת המידע הקודם; ביחס לחברה: מדד ההשוואה הרלוונטי או החסר; השפעה: מנגנון אפשרי על פעילות/רווח/תזרים והטווח בזמן; תנאים: מה טרם הושלם והסיכון העיקרי. אלו עובדות ומסקנות ציבוריות עם אסמכתאות, לא תהליך חשיבה. אין להסתפק ב"עסקה משמעותית" או בכותרת. אין להסיק מהותיות מסף אחוזים אוניברסלי.
 הסכם פיתוח משותף או מוצר/טכנולוגיה חדשים מחייבים בחינה של התועלת האסטרטגית והקשר לפעילות החברה, גם כאשר ההזמנה הראשונית קטנה. לפני פסילה סכם ב-economic_assessment ראיות ומסקנה בארבעת הסעיפים שינוי, מנגנון, היקף ותנאים, לרבות פוטנציאל מסחור ומה שלא הוכח. אין להפוך כל הסכם פיתוח למהותי אוטומטית. אל תקזז הכנסה מהזמנה מול השקעה חוזרת או מו"פ כדי לקבוע שרווח או תזרים נוטרלו: סכומים שווים אינם מוכיחים עלות, טיפול חשבונאי או מועדי תשלום זהים. הפרד הזמנה, הכנסה שתוכר, רווח, השקעה ותזרים ואת התקופות של כל אחד.
@@ -171,45 +171,67 @@ def clean_fact_candidates(raw, sources, *, present=True):
     return clean, stats
 
 
+def _source_text(f, index):
+    """The cited page, or every indexed page of the cited document when the page is missing or wrong."""
+    text = index.get((f["source"], f["page"]), "")
+    return text or "\n".join(body for (source, _), body in index.items() if source == f["source"])
+
+
+def number_in_text(value, text):
+    """The value's leading number appears as a number in the source (commas, direction marks ignored).
+
+    Tables state units in their headers, so a bare table number is evidence for "1,234 אלפי ש״ח"."""
+    match = re.search(r"\d[\d,]*(?:\.\d+)?", normalized(value))
+    if not match:
+        return False
+    number = match[0].replace(",", "").rstrip(".")
+    if len(number.replace(".", "")) < 2 and not re.search(r"%|[א-ת]|[$€£₪]|MW", value):
+        return False  # a bare single digit proves nothing
+    body = re.sub(r"(?<=\d),(?=\d{3})", "", normalized(text))
+    # Hebrew joiners before a number (כ-57, ו-14, ב-100%) are not minus signs.
+    body = re.sub(r"(?<!\w)(ו?[בלמ]?כ|ו?[בלמ]|ו|ש)[-־](?=\s*\d)", r"\1 ", body)
+    pattern = r"(?<![\d.])" + re.escape(number) + (r"(?:\.0+)?(?![\d])" if "." not in number else r"\d*(?![\d])")
+    negative = bool(re.match(r"\s*[-−(]", normalized(value)))
+    if negative:
+        pattern = r"[-−(]\s*" + pattern
+    if not re.search(pattern, body):
+        return False
+    # A stated currency or unit must be one the source uses.
+    for unit, words in UNIT_WORDS.items():
+        if re.search(words, value, re.I) and not re.search(words, text, re.I):
+            return False
+    return True
+
+
+UNIT_WORDS = {"ILS": r"ש[\"״'׳]?ח|₪|שקל|NIS|ILS", "USD": r"דולר|\$|USD", "EUR": r"אירו|יורו|€|EUR",
+              "GBP": r"ליש|פאונד|£|GBP", "MW": r"MW|מגה.?וואט|מגוואט"}
+
+
 def verify_facts(facts, index, diagnostics=None):
-    """Keep exact source/page/quote-backed values. A URL alone is not evidence."""
+    """Keep facts whose number is written in the cited official source.
+
+    The source URL must be one the bot read; the value's number must appear on the cited page (or in the same
+    document). Metric wording, period and scope are the model's labels and are kept as given."""
     accepted = []
     def reject(reason):
         if diagnostics is not None:
             diagnostics[reason] = diagnostics.get(reason, 0) + 1
+    sources = {source for source, _ in index}
     for raw in facts if isinstance(facts, list) else []:
         if not isinstance(raw, dict):
             reject("invalid_shape")
             continue
         f = {k: str(raw.get(k) if raw.get(k) is not None else "").strip() for k in FACT_FIELDS}
-        if any(not f[k] or len(f[k]) > (500 if k == "quote" else 350) for k in FACT_FIELDS):
+        if any(not f[k] for k in ("metric", "value", "source")) or any(len(f[k]) > (500 if k == "quote" else 350) for k in FACT_FIELDS):
             reject("invalid_shape")
             continue
-        if (f["source"], f["page"]) not in index:
+        if f["source"] not in sources:
             reject("source_page_missing")
             continue
-        page = cited_page(f, index)
-        if not page:
-            reject("quote_mismatch")
-            continue
-        words = normalized(f["metric"]).split()
-        metric_pattern = r"\s+".join("ה?" + re.escape(w) for w in words)
-        if not re.search(metric_pattern, normalized(f["quote"]), re.I):
-            reject("metric_mismatch")
-            continue
-        values = quantities(f["value"])
-        # The source excerpt must itself carry the amount and unit. Header-only
-        # table units need an exact excerpt that includes the header, not a guessed currency.
-        if not values or not all(contains_quantity(v, quantities(f["quote"]), exact=True) for v in values):
+        text = _source_text(f, index)
+        quoted = len(normalized(f["quote"])) >= 8 and normalized(f["quote"]) in normalized(text)
+        if not number_in_text(f["value"], text) and not (quoted and number_in_text(f["value"], f["quote"])):
             reject("value_or_unit_mismatch")
-            continue
-        period_numbers = re.findall(r"\d+", f["period"])
-        if not period_numbers or any(not re.search(r"(?<!\d)0*" + str(int(n)) + r"(?!\d)", f["quote"]) for n in period_numbers):
-            reject("period_mismatch")
-            continue
-        scope = normalized(f["scope"])
-        if scope not in normalized(f["quote"]):
-            reject("scope_mismatch")
             continue
         if f not in accepted:
             accepted.append(f)
@@ -222,43 +244,6 @@ def verify_facts(facts, index, diagnostics=None):
 
 BASELINE_LABELS = ("צבר הזמנות", "צבר עבודות", "הספק מחובר", "צבר בשל", "EBITDA", "NOI", "FFO", "ARR", "NRR",
                    "CSM", "CET1", "NIM", "ARPU", "RevPAR", "מזומנים", "חוב נטו", "שיעור תפוסה", "נכסים מנוהלים")
-
-
-def seed_facts(old_facts, index):
-    """Recheck saved pointers against read sources; discover only unambiguous labelled lines.
-
-    Does not call an AI, reclassify a report, update jobs or enqueue notifications.
-    Ambiguous tables are left missing for future source-backed extraction.
-    """
-    candidates = []
-    for raw in old_facts if isinstance(old_facts, list) else []:
-        if not isinstance(raw, dict) or not quantities(raw.get("value", "")):
-            continue
-        for (source, page), body in index.items():
-            if source != raw.get("source"):
-                continue
-            for match in AMOUNT.finditer(normalized(body)):
-                quote = normalized(body)[max(0, match.start()-100):match.end()+100]
-                f = {**raw, "source": source, "page": page, "quote": quote}
-                accepted = verify_facts([f], index)
-                candidates.extend(accepted)
-                if accepted:
-                    break
-    for (source, page), body in index.items():
-        for line in body.splitlines():
-            # Requiring explicit scope and date in the same line avoids guessing
-            # which of several period/segment columns a value belongs to.
-            dates = re.findall(r"\b\d{1,2}[./]\d{1,2}[./]20\d{2}\b|\b20\d{2}-\d{2}-\d{2}\b", line)
-            if len(set(dates)) != 1 or "מאוחד" not in line or len(quantities(line)) != 1 or len(line) > 500:
-                continue
-            label = next((label for label in BASELINE_LABELS if label in line), None)
-            match = AMOUNT.search(normalized(line))
-            if label and match:
-                metric = ("תחזית " if re.search(r"תחזית|צפוי|יעד|forecast", line, re.I) else "") + label
-                candidates.extend(verify_facts([dict(metric=metric, value=match[0], period=dates[0], scope="מאוחד",
-                    source=source, page=page, quote=line.strip())], index))
-    unique = {tuple(f[k] for k in FACT_FIELDS[:-1]): f for f in candidates}
-    return list(unique.values())[:32]
 
 
 def init(db):
@@ -301,6 +286,8 @@ def history_facts(db, issuer, rid=None):
 
 def context(db, issuer, rid=None):
     facts = history_facts(db, issuer, rid)
+    if not facts:
+        return ""  # nothing saved yet: no lines of "missing" for the model to read
     categories = {
         "פעילות וצבר": r"צבר|הספק|מכירות|הזמנות|ARR|תפוסה|אשראי|נכסים מנוהלים",
         "רווחיות ותזרים": r"רווח|EBITDA|FFO|NOI|תזרים|מרווח|CSM|NIM",
@@ -328,17 +315,20 @@ def context(db, issuer, rid=None):
 
 
 def verify_event(event, index):
+    """A named deal or project stage the cited source supports: the name is in the source, and a stage past
+    'announced' is not described there only as expected."""
     if not isinstance(event, dict):
         return None
     e = {k: str(event.get(k) or "").strip() for k in EVENT_FIELDS}
     if (e["stage"] not in STAGES or not 4 <= len(e["name"]) <= 100 or len(e["quote"]) > 500
             or e["name"] in ("הפרויקט", "העסקה", "החברה", "ההסכם", "פרויקט", "עסקה")):
         return None
-    if not cited_page(e, index) or normalized(e["name"]) not in normalized(e["quote"]):
+    if e["source"] not in {source for source, _ in index}:
         return None
-    if not re.search(STAGES[e["stage"]][1], e["quote"]):
+    text = normalized(_source_text(e, index))
+    if normalized(e["name"]) not in text or not re.search(STAGES[e["stage"]][1], text):
         return None
-    if e["stage"] not in ("announced", "delayed") and re.search(
+    if e["quote"] and normalized(e["quote"]) in text and e["stage"] not in ("announced", "delayed") and re.search(
             r"צפוי|צפויה|טרם|בכפוף|אם י|לא הושל|לא נחת|עתיד|תושלם|יושלם", e["quote"]):
         return None
     return e

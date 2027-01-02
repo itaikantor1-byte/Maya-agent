@@ -34,12 +34,21 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(quality.verify_facts([zero], {(SOURCE, "HTML"): zero["quote"]}), [zero])
         self.assertEqual(quality.verify_facts([{**FACT, "value": ""}], self.index), [])
 
-    def test_wrong_period_scope_currency_page_and_quote_rejected(self):
-        for key, value in (("period", "30.9.2025"), ("scope", "פרויקט אלפא"),
-                           ("value", "900 מיליון דולר"), ("page", "7"),
-                           ("quote", QUOTE.replace("900", "901")), ("value", '899 מיליון ש"ח')):
+    def test_number_currency_sign_and_source_must_match_the_filing(self):
+        for key, value in (("value", "900 מיליון דולר"), ("value", '899 מיליון ש"ח'), ("value", '-900 מיליון ש"ח'),
+                           ("source", "https://mayafiles.tase.co.il/other.htm"), ("value", "צבר גדול")):
             with self.subTest(key=key, value=value):
                 self.assertEqual(quality.verify_facts([{**FACT, key:value}], self.index), [])
+
+    def test_labels_are_kept_and_a_wrong_page_falls_back_to_the_document(self):
+        # Tables carry units in headers and dates in column titles: the number in the filing is the evidence.
+        for key, value in (("period", "30.9.2025"), ("scope", "פרויקט אלפא"), ("page", "7"),
+                           ("quote", ""), ("metric", "הכנסות")):
+            with self.subTest(key=key, value=value):
+                self.assertEqual(quality.verify_facts([{**FACT, key:value}], self.index), [{**FACT, key:value}])
+        table = {(SOURCE, "3"): 'אלפי ש"ח\nפחת והפחתות 15,813 14,898 20,702'}
+        da = dict(FACT, metric="פחת והפחתות", value='15,813 אלפי ש"ח', page="3", quote="")
+        self.assertEqual(quality.verify_facts([da], table), [da])
 
     def test_source_index_keeps_pdf_page_and_excludes_untrusted_hosts(self):
         pdf = SOURCE.replace(".htm", ".pdf")
@@ -139,14 +148,13 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn('secret', json.dumps(stats))
         self.assertNotIn('private', json.dumps(stats))
 
-    def test_fact_verification_diagnostics_keep_strict_evidence_requirements(self):
-        variants = [dict(FACT, page='7'), dict(FACT, quote=QUOTE.replace('900','901')),
-                    dict(FACT, metric='הכנסות'), dict(FACT, value='900 מיליון דולר'),
-                    dict(FACT, period='2025'), dict(FACT, scope='פרויקט אלפא')]
+    def test_fact_verification_diagnostics(self):
+        variants = [dict(FACT, source=SOURCE + "x"), dict(FACT, value='901 מיליון ש"ח'),
+                    dict(FACT, value='900 מיליון דולר'), dict(FACT, metric='')]
         stats = {}
-        self.assertEqual(quality.verify_facts(variants + [FACT], self.index, stats), [FACT])
-        self.assertEqual(stats, dict(source_page_missing=1, quote_mismatch=1, metric_mismatch=1,
-                                     value_or_unit_mismatch=1, period_mismatch=1, scope_mismatch=1, accepted=1))
+        self.assertEqual(quality.verify_facts(variants + [FACT, FACT], self.index, stats), [FACT])
+        self.assertEqual(stats, dict(source_page_missing=1, value_or_unit_mismatch=2, invalid_shape=1,
+                                     duplicate=1, accepted=1))
 
     def test_checked_result_retains_raw_counts_but_cannot_accept_model_counters(self):
         raw = dict(ANSWER, facts=[dict(FACT), dict(FACT, quote='')],
@@ -173,8 +181,8 @@ class EvidenceTests(unittest.TestCase):
                     scope='מאוחד', quote=quote)
         index = {(SOURCE, 'HTML'): quote}
         self.assertEqual(quality.verify_facts([fact], index), [fact])
-        self.assertEqual(quality.verify_facts([dict(fact, quote=quote.replace('כ-57', '57'))], index), [])
-        self.assertEqual(quality.verify_facts([dict(fact, value='-57 מיליון אירו')], index), [])
+        self.assertEqual(quality.verify_facts([dict(fact, value='58 מיליון אירו')], index), [])
+        self.assertEqual(quality.verify_facts([dict(fact, value='-57 מיליון אירו')], index), [])  # כ-57 is not minus
 
     def test_reported_english_prefix_amounts_support_hebrew_output(self):
         # Public source: SEC 1901279/000117891326005899/exhibit_99-1.htm,
@@ -216,7 +224,7 @@ class EvidenceTests(unittest.TestCase):
         fact = dict(FACT, metric='Backlog', value='12 מיליון דולר', period='2026',
                     scope='consolidated', quote=quote)
         self.assertEqual(quality.verify_facts([fact], {(SOURCE, 'HTML'): quote}), [fact])
-        self.assertEqual(quality.verify_facts([dict(fact, quote=quote.replace('12', '13'))],
+        self.assertEqual(quality.verify_facts([dict(fact, value='13 מיליון דולר')],
                                             {(SOURCE, 'HTML'): quote}), [])
 
     def test_retry_identifies_only_unmatched_values_without_changing_gate(self):
@@ -283,7 +291,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn('unsupported_quantity', quality.issues(
             dict(a, summary='הזמנה בסכום 13.6 מיליון דולר'), [], filing_text=source))
         self.assertEqual(quality.verify_facts([
-            dict(FACT, value='1.36 מיליון דולר', quote=source)], {(SOURCE,'HTML'):source}), [])
+            dict(FACT, value='13.6 מיליון דולר', quote=source)], {(SOURCE,'HTML'):source}), [])
 
     def test_qualitau_failure_class_requires_strategic_assessment(self):
         # Public filing topic only; no provider call or past-job reprocessing.
@@ -302,12 +310,6 @@ class EvidenceTests(unittest.TestCase):
     def test_material_needs_company_specific_explanation(self):
         self.assertEqual(quality.issues(ANSWER, []), [])
         self.assertIn("company_explanation_incomplete", quality.issues(dict(ANSWER, importance="עסקה משמעותית"), []))
-
-    def test_seed_old_facts_requires_reread_and_never_fabricates(self):
-        old = {k:v for k,v in FACT.items() if k != "quote"}
-        self.assertEqual(quality.seed_facts([old], {}), [])
-        self.assertEqual(len(quality.seed_facts([old], self.index)), 1)
-        self.assertEqual(quality.seed_facts([], {(SOURCE,"HTML"):'צבר הזמנות 900 מיליון ש"ח'}), [])
 
     def test_project_backlog_cannot_be_a_company_denominator(self):
         for scope in ("פרויקט אלפא", "חברת בת", "מגזר תעשייה", "לא ידוע", "פרויקט של הקבוצה"):
@@ -338,7 +340,8 @@ class MemoryTests(unittest.TestCase):
         for issuer,rid in (("1","10"),("2","11"),("1","20")):
             quality.remember(db, issuer, rid, [{**FACT,"value":rid+' מיליון ש"ח'}])
         self.assertEqual([f["value"] for f in quality.history_facts(db,"1","15")], ['10 מיליון ש"ח'])
-        self.assertIn("חסר נתון מאומת",quality.context(db,"3"))
+        self.assertEqual(quality.context(db,"3"), "")
+        self.assertIn("חסר נתון מאומת",quality.context(db,"1"))
 
     def test_event_stages_require_named_achieved_source_evidence(self):
         quote = "החברה השלימה את רכישת פרויקט אלפא"
@@ -354,31 +357,6 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(json.loads(payload)["previous_report"],"")
         self.assertNotIn("דיווח 11", quality.event_context(db,"1","12"))
         self.assertIn("אין בכך אישור מסירה",quality.event_context(db,"1","12"))
-
-    def test_idle_enrichment_does_not_analyze_or_change_completed_jobs(self):
-        db = self.state.db
-        db.execute("INSERT INTO jobs(id,status,subject) VALUES ('10','done','חברה-דוח רבעון 3 לשנת 2026')")
-        db.execute("INSERT INTO company_reports VALUES ('10','1',?,'not_material','תקציר')",(json.dumps([FACT]),))
-        with patch.object(main,"analyze_with_backup",side_effect=AssertionError("no AI")), patch.object(main,"queue_alert",side_effect=AssertionError("no delivery")):
-            reader=Mock(return_value={(SOURCE,"HTML"):QUOTE})
-            cards.enrich_one(self.state,reader)
-            cards.enrich_one(self.state,reader)
-        self.assertEqual(reader.call_count,1)
-        self.assertEqual(quality.status(db)["verified_facts"],1)
-        self.assertEqual(db.execute("SELECT status FROM jobs").fetchone()[0],"done")
-        self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0],0)
-
-    def test_new_input_precedes_enrichment_and_failures_back_off(self):
-        db=self.state.db
-        db.execute("INSERT INTO jobs(id,status,subject) VALUES ('10','done','חברה-דוח רבעון 3 לשנת 2026')")
-        db.execute("INSERT INTO company_reports VALUES ('10','1','[]','not_material','תקציר')")
-        db.execute("INSERT INTO jobs(id,status) VALUES ('11','pending')")
-        reader=Mock(side_effect=ValueError("fixture"))
-        cards.enrich_one(self.state,reader); reader.assert_not_called()
-        db.execute("UPDATE jobs SET status='done' WHERE id='11'")
-        cards.enrich_one(self.state,reader); cards.enrich_one(self.state,reader)
-        self.assertEqual(reader.call_count,1)
-        self.assertEqual(quality.status(db)["enriched_reports"],0)
 
 
 class PublicationTests(unittest.TestCase):
