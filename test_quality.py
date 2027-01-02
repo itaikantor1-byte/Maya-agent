@@ -433,7 +433,10 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.state.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0],0)
 
     def test_corrected_response_passes_after_one_review(self):
-        with patch.object(main,"analyze_with_backup",side_effect=[dict(ANSWER,summary="הזמנה של 700 מיליון דולר"),dict(ANSWER)]):
+        corrected = dict(ANSWER, summary=QUOTE, facts=[FACT], economic_assessment=
+            'שינוי: עדכון בצבר ההזמנות; מנגנון: אספקה עתידית ללקוחות; היקף: צבר של 900 מיליון ש"ח; תנאים: כפוף לביצוע ההזמנות')
+        wrong = dict(ANSWER, summary=QUOTE.replace('900', '700'))
+        with patch.object(main,"analyze_with_backup",side_effect=[wrong, corrected]):
             with self.assertRaises(main.WorkDeferred):main.evaluate(self.state,"50","unused","f","f")
             self.assertEqual(main.evaluate(self.state,"50","unused","f","f")[0]["decision"],"material")
 
